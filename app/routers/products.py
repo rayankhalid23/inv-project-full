@@ -13,7 +13,7 @@ from typing import Optional, List
 from app.core.deps import RoleChecker
 from app.core.websocket_manager import manager
 
-from fastapi import APIRouter, Depends, Form, File, UploadFile, status, HTTPException, Query, BackgroundTasks
+from fastapi import APIRouter, Depends, Form, File, UploadFile, status, HTTPException, Query, BackgroundTasks, Body
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy import or_, and_, func
@@ -600,6 +600,7 @@ def export_products_pdf(
     size_name: str = Query(None),
     size_names: str = Query(None, description="أسماء مقاسات متعددة مفصولة بفاصلة، لاختيار أكثر من مقاس معاً"),
     catalog_id: int = Query(None),
+    catalog_ids: str = Query(None, description="معرّفات كتالوجات متعددة مفصولة بفاصلة، لاختيار أكثر من كتالوج معاً"),
     product_name: str = Query(None),
     product_ref: str = Query(None),
     db: Session = Depends(get_db),
@@ -607,8 +608,7 @@ def export_products_pdf(
 ):
     clean_size_name = size_name.strip() if (size_name and isinstance(size_name, str)) else None
 
-    # اختيار متعدد للمقاسات: `size_names` مفصولة بفاصلة (مثال: "M,L,XL"). نُبقي
-    # `size_name` المفرد يعمل كما كان تماماً للتوافق مع أي استدعاء قديم.
+    # اختيار متعدد للمقاسات: `size_names` مفصولة بفاصلة (مثال: "M,L,XL").
     size_name_list = []
     if size_names and isinstance(size_names, str):
         seen = set()
@@ -621,18 +621,32 @@ def export_products_pdf(
     if not size_name_list and clean_size_name:
         size_name_list = [clean_size_name]
 
-    # عدّاد لكل خطوة تصفية: هو ما يسمح للرسالة أن تقول **أين** انقطعت النتائج
-    # بدل أن تتّهم آخر فلتر مهما كان السبب.
+    # اختيار متعدد للكتالوجات: `catalog_ids` مفصولة بفاصلة (مثال: "1,2,5") مع دعم `catalog_id` المفرد للتوافق
+    catalog_id_list = []
+    if catalog_ids and isinstance(catalog_ids, str):
+        seen_c = set()
+        for part in catalog_ids.split(','):
+            p_str = part.strip()
+            if p_str.isdigit():
+                cid = int(p_str)
+                if cid not in seen_c:
+                    seen_c.add(cid)
+                    catalog_id_list.append(cid)
+    if not catalog_id_list and catalog_id:
+        catalog_id_list = [int(catalog_id)]
+
+    # عدم تشغيل base.count() في المسار الناجح لتسريع التصدير (يُشغّل فقط عند الفشل للتشخيص)
     base = db.query(Product).filter(Product.deleted_at == None)
-    counts = {"total": base.count(), "after_catalog": None, "after_size": None,
+    counts = {"total": None, "after_catalog": None, "after_size": None,
               "after_text": None, "renderable": 0}
 
     catalog_name = None
-    if catalog_id:
-        catalog_row = db.query(Catalog).filter(Catalog.id == catalog_id).first()
-        catalog_name = catalog_row.name if catalog_row else None
+    if catalog_id_list:
+        cat_rows = db.query(Catalog).filter(Catalog.id.in_(catalog_id_list)).all()
+        catalog_name = "، ".join(r.name for r in cat_rows if r.name) or None
 
-    filter_lines = _describe_filters(catalog_name, catalog_id,
+    first_catalog_id = catalog_id_list[0] if len(catalog_id_list) == 1 else None
+    filter_lines = _describe_filters(catalog_name, first_catalog_id,
                                      "، ".join(size_name_list) if size_name_list else None,
                                      product_name, product_ref)
 
@@ -643,9 +657,9 @@ def export_products_pdf(
 
     query = base
 
-    # 1) الكتالوج
-    if catalog_id:
-        query = query.filter(Product.catalog_id == catalog_id)
+    # 1) الكتالوج (واحد أو متعدد)
+    if catalog_id_list:
+        query = query.filter(Product.catalog_id.in_(catalog_id_list))
 
     # 2) المقاس (واحد أو أكثر) — استعلام فرعي سريع جداً بدلاً من correlated EXISTS المتكررة
     if size_name_list:
@@ -685,16 +699,14 @@ def export_products_pdf(
         counts["total"] = base.count()
         if counts["total"] == 0:
             fail("total")
-        if catalog_id:
-            counts["after_catalog"] = base.filter(Product.catalog_id == catalog_id).count()
+        if catalog_id_list:
+            counts["after_catalog"] = base.filter(Product.catalog_id.in_(catalog_id_list)).count()
             if counts["after_catalog"] == 0:
                 fail("catalog")
         if size_name_list:
             counts["after_size"] = 0
-            # سبب دقيق بدل الرسالة العامة: مقاس غير موجود؟ غير مضاف لأي منتج؟
-            # نفدت كميته؟ أم متوفر لكن في كتالوج آخر غير المختار؟
             reason, extra = _size_list_availability_report(
-                db, size_name_list, catalog_id=catalog_id, catalog_name=catalog_name)
+                db, size_name_list, catalog_id=first_catalog_id, catalog_name=catalog_name)
             fail("size", extra_lines=extra or None, reason_override=reason)
         fail("text")
 
@@ -727,7 +739,7 @@ def export_products_pdf(
           action_target="report",
           target_id=0,
           action_type="export_pdf",
-          details={"type": "catalog", "catalog_id": catalog_id,
+          details={"type": "catalog", "catalog_ids": catalog_id_list,
                    "size_names": size_name_list, "cards": len(cards)}
           )
 
@@ -939,7 +951,71 @@ def get_product_full_details(
         "total_available": product.total_available or 0,
         "total_reserved": product.total_reserved or 0,
         "total_sold": product.total_sold or 0,
+        "show_in_store": bool(getattr(product, "show_in_store", True)),
+        "faqs": product.faqs if isinstance(getattr(product, "faqs", None), list) else [],
         "colors": processed_colors
-    }        
+    }
 
-    
+
+@router.patch("/{product_id}/toggle-store-visibility", summary="إظهار أو إخفاء منتج في المتجر الإلكتروني")
+def toggle_product_store_visibility(
+    product_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2])),
+):
+    product = db.query(Product).filter(Product.id == product_id, Product.deleted_at.is_(None)).first()
+    if not product:
+        raise HTTPException(status_code=404, detail="المنتج غير موجود")
+    product.show_in_store = not bool(getattr(product, "show_in_store", True))
+    db.commit()
+    db.refresh(product)
+    return {
+        "id": product.id,
+        "name": product.name,
+        "show_in_store": bool(product.show_in_store),
+        "message": "تم إظهار المنتج في المتجر الإلكتروني" if product.show_in_store else "تم إخفاء المنتج من المتجر الإلكتروني",
+    }
+
+
+@router.get("/{product_id}/faqs", summary="جلب الأسئلة الشائعة للمنتج")
+def get_product_faqs(
+    product_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2, 3])),
+):
+    product = db.query(Product).filter(Product.id == product_id, Product.deleted_at.is_(None)).first()
+    if not product:
+        raise HTTPException(status_code=404, detail="المنتج غير موجود")
+    faqs = product.faqs if isinstance(product.faqs, list) else []
+    return {"product_id": product.id, "faqs": faqs}
+
+
+@router.put("/{product_id}/faqs", summary="حفظ الأسئلة الشائعة للمنتج")
+def update_product_faqs(
+    product_id: int,
+    payload: dict = Body(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2])),
+):
+    product = db.query(Product).filter(Product.id == product_id, Product.deleted_at.is_(None)).first()
+    if not product:
+        raise HTTPException(status_code=404, detail="المنتج غير موجود")
+    raw_faqs = payload.get("faqs") if isinstance(payload, dict) else []
+    cleaned = []
+    if isinstance(raw_faqs, list):
+        for idx, item in enumerate(raw_faqs[:30]):
+            if not isinstance(item, dict):
+                continue
+            q = str(item.get("question") or "").strip()
+            a = str(item.get("answer") or "").strip()
+            if not q or not a:
+                continue
+            cleaned.append({
+                "id": str(item.get("id") or f"faq-{idx + 1}"),
+                "question": q[:300],
+                "answer": a[:1000],
+            })
+    product.faqs = cleaned
+    db.commit()
+    db.refresh(product)
+    return {"product_id": product.id, "faqs": cleaned, "message": "تم حفظ الأسئلة الشائعة بنجاح"}

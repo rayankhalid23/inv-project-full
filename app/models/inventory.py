@@ -22,6 +22,7 @@ class Catalog(Base):
     __tablename__ = "catalogs"
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(255), nullable=False)
+    show_in_store = Column(Boolean, default=True, server_default="1", nullable=False)
     created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
     is_active = Column(Boolean, default=True)
     created_at = Column(TIMESTAMP, server_default=func.now())
@@ -40,6 +41,8 @@ class Product(Base):
     code = Column(String(100), unique=True, nullable=False)
     main_image = Column(String(500), nullable=True) # الحقل الناقص (رابط الصورة)
     description = Column(String(1000), nullable=False)
+    faqs = Column(JSON, nullable=True)  # أبرز الأسئلة والأجوبة الخاصة بالمنتج [{id, question, answer}]
+    show_in_store = Column(Boolean, default=True, server_default="1", nullable=False)
     
     # الحقول المالية
     cost_price = Column(Numeric(12, 2), nullable=False)

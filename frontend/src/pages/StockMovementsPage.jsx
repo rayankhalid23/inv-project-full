@@ -114,7 +114,13 @@ export default function StockMovementsPage() {
       const list  = Array.isArray(res) ? res : (res.items || []);
       const total = res.total !== undefined ? res.total : list.length;
 
-      const mapped = list.map(item => {
+      const mapped = list
+        .filter(item => {
+          const pName = (item.product?.name || item.variant?.color?.product?.name || item.product_name || '').trim();
+          const qty = Number(item.quantity_change ?? 0);
+          return pName && pName !== 'N/A' && pName !== 'منتج غير معروف' && qty !== 0;
+        })
+        .map(item => {
         const vObj = item.variant || {};
         const cObj = vObj.color  || {};
         const pObj = item.product || cObj.product || {};

@@ -15,7 +15,19 @@ from app.models.user import User
 from app.models.order import Order
 from app.schemas.order_schema import (
     OrderCreate, OrderUpdate, OrderResponse, 
-    OrderFullDetailResponse, DeliveryAssignRequest, QRScanRequest, QuickSaleRequest
+    OrderFullDetailResponse, DeliveryAssignRequest, QRScanRequest, QuickSaleRequest,
+    DeliveryPickupRequest, DeliveryHoldRequest, DeliveryCompleteRequest,
+    SalesReturnExchangeCreate, CashCustodySettleRequest,
+)
+from app.services.delivery_service import (
+    get_delivery_drivers_logic,
+    get_driver_orders_logic,
+    driver_confirm_pickup_logic,
+    driver_hold_order_logic,
+    driver_complete_order_logic,
+    create_sales_return_exchange_logic,
+    get_cash_custody_summary_logic,
+    settle_driver_cash_custody_logic,
 )
 
 # الخدمات (Services)
@@ -27,6 +39,7 @@ from app.services.order_service import (
     update_order_master_logic,
     delete_order_logic, 
     get_orders_comprehensive_logic,
+    get_orders_summary_counts_logic,
     process_qr_scan_logic, 
     assign_delivery_logic, 
     standalone_return_logic,
@@ -129,16 +142,34 @@ def read_orders(
     skip: int = 0, 
     limit: int = 50, 
     status: Optional[str] = None, 
-    search: Optional[str] = None
+    search: Optional[str] = None,
+    employee_id: Optional[int] = None,
+    date_filter: Optional[str] = None,
 ):
     orders = get_orders_comprehensive_logic(
         db=db, 
         skip=skip, 
         limit=limit, 
         status=status, 
-        search=search
+        search=search,
+        employee_id=employee_id,
+        date_filter=date_filter,
     )
     return orders
+
+
+@router.get("/summary-counts")
+def read_orders_summary_counts(
+    db: Session = Depends(get_db),
+    employee_id: Optional[int] = None,
+    date_filter: Optional[str] = None,
+):
+    """جلب عدادات الإحصائيات والفلاتر الكاملة من قاعدة البيانات (ثابتة عند التنقل بين الحالات)"""
+    return get_orders_summary_counts_logic(
+        db=db,
+        employee_id=employee_id,
+        date_filter=date_filter,
+    )
 
 
 @router.post("/{order_id}/scan")
@@ -239,11 +270,155 @@ def assign_delivery(
     delivery_data: DeliveryAssignRequest, 
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db), 
-    current_user = Depends(get_current_user)
+    current_user = Depends(RoleChecker([1, 2, 3]))
 ):
     order = assign_delivery_logic(db=db, order_id=order_id, delivery_data=delivery_data, user_id=current_user.id)
     background_tasks.add_task(broadcast_inventory_update, SessionLocal, manager)
     return order
+
+
+# ==================== مسارات نظام موظف التوصيل ==================== #
+
+@router.get("/delivery/drivers")
+def get_delivery_drivers(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2, 3])),
+):
+    """جلب قائمة موظفي التوصيل النشطين (الرتبة 4) للاختيار عند الإسناد"""
+    return get_delivery_drivers_logic(db)
+
+
+@router.get("/delivery/my-orders")
+def get_my_delivery_orders(
+    delivery_filter: Optional[str] = None,
+    search: Optional[str] = None,
+    driver_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2, 4])),
+):
+    """جلب طلبات موظف التوصيل مع العدادات الحية لكل حالة"""
+    return get_driver_orders_logic(
+        db=db,
+        current_user=current_user,
+        delivery_filter=delivery_filter,
+        search=search,
+        driver_id=driver_id,
+    )
+
+
+@router.post("/delivery/{order_id}/pickup")
+def confirm_delivery_pickup(
+    order_id: int,
+    payload: Optional[DeliveryPickupRequest] = None,
+    background_tasks: BackgroundTasks = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2, 4])),
+):
+    """تأكيد استلام الطلبية من المخزن"""
+    res = driver_confirm_pickup_logic(
+        db=db,
+        order_id=order_id,
+        current_user=current_user,
+        note=payload.note if payload else None,
+    )
+    if background_tasks:
+        background_tasks.add_task(broadcast_inventory_update, SessionLocal, manager)
+    return res
+
+
+@router.post("/delivery/{order_id}/hold")
+def hold_delivery_order(
+    order_id: int,
+    payload: DeliveryHoldRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2, 4])),
+):
+    """وضع الطلبية تحت الانتظار مع سبب إجباري"""
+    res = driver_hold_order_logic(
+        db=db,
+        order_id=order_id,
+        current_user=current_user,
+        note=payload.note,
+    )
+    background_tasks.add_task(broadcast_inventory_update, SessionLocal, manager)
+    return res
+
+
+@router.post("/delivery/{order_id}/complete")
+def complete_delivery_order(
+    order_id: int,
+    payload: DeliveryCompleteRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2, 4])),
+):
+    """إنهاء الطلبية عند الباب (توصيل كامل / جزئي / تسوية استبدال / إلغاء)"""
+    res = driver_complete_order_logic(
+        db=db,
+        order_id=order_id,
+        current_user=current_user,
+        payload=payload,
+    )
+    background_tasks.add_task(broadcast_inventory_update, SessionLocal, manager)
+    return res
+
+
+# ==================== مسار الاستبدال والاسترجاع عبر موظف المبيعات ==================== #
+
+@router.post("/{order_id}/return-exchange")
+def create_sales_return_exchange(
+    order_id: int,
+    payload: SalesReturnExchangeCreate,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2, 3])),
+):
+    """إنشاء طلب استبدال أو استرجاع أو متداخل مرتبط بطلب سابق"""
+    res = create_sales_return_exchange_logic(
+        db=db,
+        parent_order_id=order_id,
+        payload=payload,
+        current_user=current_user,
+    )
+    background_tasks.add_task(broadcast_inventory_update, SessionLocal, manager)
+    return res
+
+
+# ==================== مسارات عهدة النقد (Cash Custody) ==================== #
+
+@router.get("/cash-custody")
+def get_cash_custody(
+    driver_id: Optional[int] = None,
+    status_filter: str = "unsettled",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2])),
+):
+    """جلب ملخص وتفاصيل عهدة النقد لكل موظف توصيل"""
+    return get_cash_custody_summary_logic(
+        db=db,
+        driver_id=driver_id,
+        status_filter=status_filter,
+    )
+
+
+@router.post("/cash-custody/settle")
+def settle_cash_custody(
+    payload: CashCustodySettleRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2])),
+):
+    """تسوية عهدة النقد لموظف توصيل محدد"""
+    res = settle_driver_cash_custody_logic(
+        db=db,
+        driver_id=payload.driver_id,
+        payment_ids=payload.payment_ids,
+        note=payload.note,
+        current_user=current_user,
+    )
+    background_tasks.add_task(broadcast_inventory_update, SessionLocal, manager)
+    return res
 
 
 @router.delete("/{order_id}/delete")

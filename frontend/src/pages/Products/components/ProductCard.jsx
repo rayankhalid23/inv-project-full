@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { MoreVertical, Package, Copy, Check, Download, Edit2, Trash2, Tag, Eye, Loader2, AlertCircle } from 'lucide-react';
+import { MoreVertical, Package, Copy, Check, Download, Edit2, Trash2, Tag, Eye, Loader2, AlertCircle, HelpCircle, Store } from 'lucide-react';
 import ProductFormDialog from "./ProductFormDialog";
+import ProductFaqsModal from "./ProductFaqsModal";
 import { catalogApi } from "../../../api/catalogApi";
 import { mediaUrl, onImageError } from "../../../utils/media";
 import { saveOfflineAction } from "../../../utils/idbStorage";
@@ -14,6 +15,7 @@ const ProductCard = ({ product, onEdit, onDelete, onDownloadQR, onEditSuccess, c
   const [errorMessage, setErrorMessage] = useState(null); 
   const [successMessage, setSuccessMessage] = useState(null);
   const [showConfirm, setShowConfirm] = useState(false); // حالة رسالة التأكيد المخصصة
+  const [isFaqsOpen, setIsFaqsOpen] = useState(false);
   
   // حزام الأمان: إذا مرر canManage من الأب نستخدمه، وإلا نقرأ role_id من localStorage
   const isManager = passedCanManage !== undefined
@@ -220,6 +222,26 @@ const ProductCard = ({ product, onEdit, onDelete, onDownloadQR, onEditSuccess, c
                       تعديل <Edit2 size={14} className="text-amber-500" />
                   </button>
                   )}
+                  {isManager && (
+                  <button onClick={() => { setIsFaqsOpen(true); setShowMenu(false); }} className="w-full flex items-center justify-between px-4 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors">
+                      الأسئلة الشائعة <HelpCircle size={14} className="text-indigo-500" />
+                  </button>
+                  )}
+                  {isManager && (
+                  <button
+                    onClick={async () => {
+                      setShowMenu(false);
+                      try {
+                        await catalogApi.toggleProductStoreVisibility(product.id);
+                        if (onEditSuccess) onEditSuccess();
+                      } catch {}
+                    }}
+                    className="w-full flex items-center justify-between px-4 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors"
+                  >
+                    {product.show_in_store === false ? 'إظهار في المتجر' : 'إخفاء من المتجر'}
+                    <Store size={14} className={product.show_in_store === false ? 'text-slate-400' : 'text-emerald-600'} />
+                  </button>
+                  )}
                   <div className="h-px bg-slate-50 mx-2 my-1" />
                   {isManager && (
                   <button onClick={() => { setShowConfirm(true); setShowMenu(false); }} className="w-full flex items-center justify-between px-4 py-2.5 text-xs font-bold text-red-500 hover:bg-red-50 transition-colors">
@@ -255,6 +277,16 @@ const ProductCard = ({ product, onEdit, onDelete, onDownloadQR, onEditSuccess, c
         initialMode="view"
         onSaveSuccess={() => {
           setIsDetailsOpen(false);
+          if (onEditSuccess) onEditSuccess();
+        }}
+      />
+
+      <ProductFaqsModal
+        open={isFaqsOpen}
+        onClose={() => setIsFaqsOpen(false)}
+        product={product}
+        onSaved={() => {
+          setIsFaqsOpen(false);
           if (onEditSuccess) onEditSuccess();
         }}
       />

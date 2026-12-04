@@ -801,14 +801,16 @@ def get_advanced_inventory_ledger(
 
     all_items = []
     
-    # 1. معالجة حركات المخزن (التوالف، الرواجع، التوريد، إلخ)
+    # 1. معالجة حركات المخزن الحقيقية فقط (استبعاد السجلات الفارغة أو بدون منتج أو بكمية صفر)
     for item, usr, var, col, prod in items_inv:
+        if not prod or not getattr(prod, 'name', None) or (item.quantity_change or 0) == 0:
+            continue
         # جلب القاموس الأساسي للحفاظ على بنية العلاقات القديمة
         base_movement = standardize_inventory_movement(item, usr, var, col, prod)
         
         # استخراج المقاس ديناميكياً وبشكل آمن تماماً
-        size_value = "N/A"
-        if var : 
+        size_value = "—"
+        if var:
             raw_size = getattr(var, 'size', None)
             if raw_size:
                 size_value = raw_size if isinstance(raw_size, str) else getattr(raw_size, 'name', getattr(raw_size, 'value', str(raw_size)))
@@ -826,51 +828,23 @@ def get_advanced_inventory_ledger(
         }
         movement_type_ar = type_mapping.get(item.movement_type, item.movement_type)
 
-        # دمج الحقول الجديدة المطلوبة في جذر الكائن (Root) لسرعة القراءة
         base_movement.update({
             "movement_type_display": movement_type_ar,
-            "product_name": prod.name if prod else "منتج غير معروف",
-            "variant_color": getattr(col, 'name', getattr(col, 'color_name', 'N/A')) if col else "N/A",
+            "product_name": prod.name,
+            "variant_color": getattr(col, 'name', getattr(col, 'color_name', '—')) if col else "—",
             "variant_size": size_value,
-            "responsible_user": usr.name if usr else "غير معروف",
-            "affected_quantity": abs(item.quantity_change),  # تحويل الكمية لقيمة موجبة واضحة للعرض
+            "responsible_user": usr.name if usr else "النظام",
+            "affected_quantity": abs(item.quantity_change),
             "product_image": get_best_image(prod, col)
         })
         all_items.append(base_movement)
 
-    # 2. معالجة سجلات الرقابة (System Audit Logs) للحفاظ على وحدة هيكل البيانات
-    for item, usr in items_audit:
-        base_audit = standardize_system_audit_log(item, usr)
-        base_audit.update({
-            "movement_type_display": f"سجل نظام ({item.action_type})",
-            "product_name": prod.name if prod else "N/A",
-            "variant_size": "N/A",
-            "variant_color": "N/A",
-            "responsible_user": usr.name if usr else "غير معروف",
-            "affected_quantity": 0,
-            "product_image": None
-        })
-        all_items.append(base_audit)
-
-    # 3. معالجة حركات الطلبات (Order Actions)
-    for item, usr, ord_obj in items_order:
-        base_order = standardize_order_action(item, usr, ord_obj)
-        base_order.update({
-            "movement_type_display": f"حركة طلب ({item.action_type})",
-            "product_name": f"طلب عميل: {ord_obj.customer_name}" if ord_obj else "N/A",
-            "variant_size": "N/A",
-            "variant_color": "N/A",
-            "responsible_user": usr.name if usr else "غير معروف",
-            "affected_quantity": 0,
-            "product_image": None 
-        })
-        all_items.append(base_order)
-
+    # استبعاد سجلات الرقابة وحركات الطلبات الفارغة (كمية 0 وبدون منتج) من صفحة حركات المخزون
     all_items.sort(key=lambda x: x["created_at"], reverse=True)
     sliced_items = all_items[skip : skip + limit]
 
     return {
-        "total": total_count,
+        "total": count_inv,
         "items": sliced_items
     }
 

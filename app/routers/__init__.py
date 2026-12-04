@@ -12,6 +12,9 @@ from .variants import router as variants_router
 from .inventory_movement_router import router as inventory_router
 from .order_router import router as orders_router
 from .Reporting import router as analytics_router
+from .live_router import router as live_router
+from .storefront_router import router as storefront_router
+from .notifications import router as notifications_router
 
 # المجمع الرئيسي
 api_router = APIRouter()
@@ -29,5 +32,8 @@ api_router.include_router(colors_router, prefix="/colors", tags=["Colors"], depe
 api_router.include_router(products_router, prefix="/products", tags=["Products"], dependencies=protected_dependencies)
 api_router.include_router(variants_router, prefix="/variants", tags=["Variants"], dependencies=protected_dependencies)
 api_router.include_router(inventory_router, prefix="/inventory", tags=["Inventory"], dependencies=protected_dependencies)
+api_router.include_router(live_router, prefix="/orders", tags=["Live"])
 api_router.include_router(orders_router, prefix="/orders", tags=["Orders"], dependencies=protected_dependencies)
 api_router.include_router(analytics_router, prefix="/analytics", tags=["Analytics & Reports"], dependencies=protected_dependencies)
+api_router.include_router(storefront_router, prefix="/saas", tags=["Online Storefront"])
+api_router.include_router(notifications_router, prefix="/notifications", tags=["Notifications"], dependencies=protected_dependencies)

@@ -1,5 +1,6 @@
 import React, { Suspense, lazy } from 'react';
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
+import { Routes, Route, Navigate } from 'react-router-dom';
+import { GuardedBrowserRouter as Router } from './context/UnsavedChangesContext';
 import { useAuth } from './context/AuthContext';
 import { Toaster } from 'react-hot-toast';
 import MainLayout from './components/layout/MainLayout';
@@ -43,6 +44,9 @@ const ProductsPage = lazyWithRetry(() => import('./pages/Products/ProductsPage')
 const SalesPage = lazyWithRetry(() => import('./pages/SalesPage'));
 const StockMovementsPage = lazyWithRetry(() => import('./pages/StockMovementsPage'));
 const Reports = lazyWithRetry(() => import('./pages/Reports/Reports').then(m => ({ default: m.Reports })));
+const DeliveryOrdersPage = lazyWithRetry(() => import('./pages/DeliveryOrdersPage'));
+const OnlineStorePage = lazyWithRetry(() => import('./pages/OnlineStorePage'));
+const StorefrontPage = lazyWithRetry(() => import('./pages/StorefrontPage'));
 
 /** شاشة تحميل بسيطة أثناء جلب جزء الصفحة المطلوب */
 const RouteFallback = () => (
@@ -73,6 +77,28 @@ const ProtectedRoute = ({ children }) => {
   return children;
 };
 
+/**
+ * حارس مسار خاص بعزل موظف التوصيل (role_id === 4) على /delivery و /settings فقط
+ */
+const NonDriverRoute = ({ children }) => {
+  const { user } = useAuth();
+  if (Number(user?.role_id) === 4) {
+    return <Navigate to="/delivery" replace />;
+  }
+  return children;
+};
+
+/**
+ * حارس مسار يجعل صفحة طلبات التوصيل حصرية لموظف التوصيل (role_id === 4) فقط
+ */
+const DriverOnlyRoute = ({ children }) => {
+  const { user } = useAuth();
+  if (Number(user?.role_id) !== 4) {
+    return <Navigate to="/" replace />;
+  }
+  return children;
+};
+
 function App() {
   return (
     <ErrorBoundary>
@@ -97,8 +123,20 @@ function App() {
       <Router>
         <Suspense fallback={<RouteFallback />}>
           <Routes>
-            {/* 1. صفحة الدخول: مستقلة تماماً خارج الهيكل العام */}
+            {/* 1. صفحة الدخول والمتجر الإلكتروني العام (خارج الهيكل الإداري) */}
             <Route path="/login" element={<EmployeeLogin />} />
+            <Route path="/shop" element={<StorefrontPage mode="shop" />} />
+            <Route path="/shop/:storeSlug" element={<StorefrontPage mode="shop" />} />
+            <Route
+              path="/store-builder"
+              element={
+                <ProtectedRoute>
+                  <NonDriverRoute>
+                    <StorefrontPage mode="builder" />
+                  </NonDriverRoute>
+                </ProtectedRoute>
+              }
+            />
 
             {/* 2. المسارات المحمية: يتم تغليفها بـ ProtectedRoute و MainLayout */}
             <Route 
@@ -109,14 +147,17 @@ function App() {
               }
             >
               {/* جميع المسارات هنا سيتم رندرها داخل الـ <Outlet /> الموجود في MainLayout */}
-              <Route index element={<Dashboard />} />
-              <Route path="/products" element={<ProductsPage />} />
-              <Route path="/employees" element={<Employees />} />
+              <Route index element={<NonDriverRoute><Dashboard /></NonDriverRoute>} />
+              <Route path="/online-store" element={<NonDriverRoute><OnlineStorePage /></NonDriverRoute>} />
+              <Route path="/online-store/basics" element={<NonDriverRoute><OnlineStorePage /></NonDriverRoute>} />
+              <Route path="/products" element={<NonDriverRoute><ProductsPage /></NonDriverRoute>} />
+              <Route path="/employees" element={<NonDriverRoute><Employees /></NonDriverRoute>} />
               <Route path="/settings" element={<Settings />} />
-              <Route path="/sales" element={<SalesPage />} />
-              <Route path="/stock-movements" element={<StockMovementsPage />} />
-              <Route path="/quick-scan" element={<QuickScanPage />} />
-              <Route path="/reports" element={<Reports />} />
+              <Route path="/sales" element={<NonDriverRoute><SalesPage /></NonDriverRoute>} />
+              <Route path="/stock-movements" element={<NonDriverRoute><StockMovementsPage /></NonDriverRoute>} />
+              <Route path="/quick-scan" element={<NonDriverRoute><QuickScanPage /></NonDriverRoute>} />
+              <Route path="/reports" element={<NonDriverRoute><Reports /></NonDriverRoute>} />
+              <Route path="/delivery" element={<DriverOnlyRoute><DeliveryOrdersPage /></DriverOnlyRoute>} />
             </Route>
 
             {/* مسار افتراضي لإعادة التوجيه في حال كتابة رابط خطأ */}

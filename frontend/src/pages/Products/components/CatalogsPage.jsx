@@ -2,10 +2,11 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { 
   LayoutGrid, MoreVertical, Loader2, Plus, Search, 
   FileDown, Edit2, Power, X, CheckCircle2, AlertCircle,
-  ChevronLeft, Calendar, FolderOpen, QrCode, SlidersHorizontal, ChevronDown
+  ChevronLeft, Calendar, FolderOpen, QrCode, SlidersHorizontal, ChevronDown, Store
 } from 'lucide-react';
 import { catalogApi } from "../../../api/catalogApi";
 import ProductCard from "./ProductCard"; 
+import CatalogStoreProductsModal from "./CatalogStoreProductsModal";
 import { saveOfflineAction } from "../../../utils/idbStorage";
 import { isNetworkError, describeApiError } from "../../../utils/netErrors"; 
 
@@ -71,13 +72,14 @@ const CatalogsPage = ({
   const [catalogName, setCatalogName] = useState('');
   
   const [filterData, setFilterData] = useState({ sizes: [], catalogs: [] });
-  const [pdfFilters, setPdfFilters] = useState({ size_names: [], catalog_id: '' });
+  const [pdfFilters, setPdfFilters] = useState({ size_names: [], catalog_ids: [] });
 
   const [actionLoading, setActionLoading] = useState(false);
   const [pdfLoading, setPdfLoading] = useState(false);
   const [errors, setErrors] = useState(null);
   const [successMsg, setSuccessMsg] = useState('');
   const [activeMenu, setActiveMenu] = useState(null);
+  const [storeProductsModalCatalog, setStoreProductsModalCatalog] = useState(null);
 
   const [isCatDropdownOpen, setIsCatDropdownOpen] = useState(false);
   const [isSizeDropdownOpen, setIsSizeDropdownOpen] = useState(false);
@@ -101,9 +103,9 @@ const CatalogsPage = ({
     return q ? list.filter(s => String(s.name || '').toLowerCase().includes(q)) : list;
   }, [filterData.sizes, sizeSearch]);
 
-  const selectedCatalogObj = useMemo(
-    () => filterData.catalogs.find(c => String(c.id) === String(pdfFilters.catalog_id)),
-    [filterData.catalogs, pdfFilters.catalog_id]
+  const selectedCatalogObjs = useMemo(
+    () => filterData.catalogs.filter(c => (pdfFilters.catalog_ids || []).includes(Number(c.id))),
+    [filterData.catalogs, pdfFilters.catalog_ids]
   );
 
 
@@ -329,8 +331,10 @@ const CatalogsPage = ({
     if (pdfFilters.size_names && pdfFilters.size_names.length > 0) {
       cleanFilters.size_names = pdfFilters.size_names.join(',');
     }
-    // Number() صراحةً: الخادم يتوقع catalog_id عدداً صحيحاً، وإرساله نصاً يعطي 422
-    if (pdfFilters.catalog_id) cleanFilters.catalog_id = Number(pdfFilters.catalog_id);
+    // نرسل الكتالوجات المختارة (واحد أو أكثر) مفصولة بفاصلة
+    if (pdfFilters.catalog_ids && pdfFilters.catalog_ids.length > 0) {
+      cleanFilters.catalog_ids = pdfFilters.catalog_ids.join(',');
+    }
 
     try {
       await catalogApi.exportProductsPdf(cleanFilters);
@@ -717,6 +721,30 @@ useEffect(() => {
                       <button onClick={(e) => { e.stopPropagation(); setSelectedCatalog(catalog); setCatalogName(catalog.name); setModalMode('edit'); setIsModalOpen(true); setActiveMenu(null); }} className="w-full flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-2 sm:py-3 text-xs sm:text-sm text-slate-600 hover:bg-slate-50 rounded-t-xl sm:rounded-t-2xl">
                         <Edit2 size={14} className="text-blue-500 sm:w-4 sm:h-4" /> تعديل الاسم
                       </button>
+                      <button
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          setActiveMenu(null);
+                          try {
+                            await catalogApi.toggleCatalogStoreVisibility(catalog.id);
+                            onRefresh?.();
+                          } catch {}
+                        }}
+                        className="w-full flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-2 sm:py-3 text-xs sm:text-sm text-slate-600 hover:bg-slate-50 border-t border-slate-50"
+                      >
+                        <Store size={14} className={catalog.show_in_store === false ? "text-slate-400" : "text-emerald-600"} />
+                        {catalog.show_in_store === false ? 'إظهار في المتجر' : 'إخفاء من المتجر'}
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setStoreProductsModalCatalog(catalog);
+                          setActiveMenu(null);
+                        }}
+                        className="w-full flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-2 sm:py-3 text-xs sm:text-sm text-slate-600 hover:bg-slate-50 border-t border-slate-50"
+                      >
+                        <Store size={14} className="text-[#800000]" /> منتجات المتجر
+                      </button>
                       <button onClick={(e) => { e.stopPropagation(); handleToggleStatus(catalog); }} className="w-full flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-2 sm:py-3 text-xs sm:text-sm text-slate-600 hover:bg-slate-50 rounded-b-xl sm:rounded-b-2xl border-t border-slate-50">
                         <Power size={14} className={catalog.is_active ? "text-red-500" : "text-emerald-500" } />
                         {catalog.is_active ? 'الغاء التنشيط' : 'تنشيط'}
@@ -870,11 +898,13 @@ useEffect(() => {
                 <div className="space-y-2 relative">
                   <label className="flex items-center justify-between gap-2 text-xs font-black text-slate-500 mr-1">
                     <span className="flex items-center gap-2">
-                      <FolderOpen size={14} className="text-[#800000]" /> اختيار كتالوج محدد
+                      <FolderOpen size={14} className="text-[#800000]" /> اختيار كتالوج أو أكثر
                     </span>
                     {filterData.catalogs.length > 0 && (
                       <span className="text-[10px] font-bold text-slate-400">
-                        {filterData.catalogs.length} كتالوج نشط
+                        {selectedCatalogObjs.length > 0
+                          ? `تم اختيار ${selectedCatalogObjs.length} من ${filterData.catalogs.length}`
+                          : `${filterData.catalogs.length} كتالوج نشط`}
                       </span>
                     )}
                   </label>
@@ -883,19 +913,20 @@ useEffect(() => {
                     className="w-full px-4 py-4 bg-slate-50 border border-slate-100 rounded-2xl flex justify-between items-center cursor-pointer hover:bg-white transition-all"
                   >
                     <span className="font-bold text-sm text-slate-700 truncate ml-2">
-                      {selectedCatalogObj?.name || "جميع الكتالوجات"}
+                      {selectedCatalogObjs.length === 0
+                        ? "جميع الكتالوجات"
+                        : selectedCatalogObjs.length <= 2
+                        ? selectedCatalogObjs.map(c => c.name).join('، ')
+                        : `${selectedCatalogObjs.slice(0, 2).map(c => c.name).join('، ')} (+${selectedCatalogObjs.length - 2})`}
                     </span>
                     <ChevronDown size={18} className={`text-slate-400 transition-transform ${isCatDropdownOpen ? 'rotate-180' : ''}`} />
                   </div>
 
-                  {/* تحذير مبكر: الكتالوج مختار لكنه لن ينتج أي كرت — أفضل من
-                      اكتشاف ذلك بعد الضغط على "تحميل PDF" وانتظار رد الخادم. */}
-                  {selectedCatalogObj && selectedCatalogObj.in_stock_count === 0 && (
+                  {/* تحذير مبكر إذا كانت كل الكتالوجات المختارة فارغة */}
+                  {selectedCatalogObjs.length > 0 && selectedCatalogObjs.every(c => c.in_stock_count === 0) && (
                     <p className="flex items-center gap-1.5 text-[11px] font-bold text-amber-600 mr-1">
                       <AlertCircle size={13} className="shrink-0" />
-                      {selectedCatalogObj.products_count === 0
-                        ? 'هذا الكتالوج لا يحتوي على أي منتج — لن يخرج منه ملف.'
-                        : 'كل مقاسات هذا الكتالوج كميتها صفر — لن يخرج منه ملف.'}
+                      الكتالوجات المختارة لا تحتوي على مقاسات متوفرة حالياً — لن يخرج منها ملف.
                     </p>
                   )}
 
@@ -917,25 +948,44 @@ useEffect(() => {
                       </div>
                       <div className="max-h-[260px] overflow-y-auto custom-scrollbar font-bold text-sm">
                         <div
-                          onClick={() => { setPdfFilters({...pdfFilters, catalog_id: ''}); setIsCatDropdownOpen(false); }}
-                          className="px-5 py-3 hover:bg-slate-50 cursor-pointer border-b border-slate-50 text-slate-400"
+                          onClick={() => { setPdfFilters({ ...pdfFilters, catalog_ids: [] }); setIsCatDropdownOpen(false); }}
+                          className={`px-5 py-3 hover:bg-slate-50 cursor-pointer border-b border-slate-50 flex items-center justify-between ${
+                            (pdfFilters.catalog_ids || []).length === 0 ? 'text-[#800000] bg-[#80000005]' : 'text-slate-400'
+                          }`}
                         >
-                          جميع الكتالوجات
+                          <span>جميع الكتالوجات</span>
+                          {(pdfFilters.catalog_ids || []).length === 0 && <CheckCircle2 size={15} className="text-[#800000]" />}
                         </div>
                         {visibleCatalogs.map(cat => {
                           const empty = cat.in_stock_count === 0;
+                          const isChecked = (pdfFilters.catalog_ids || []).includes(Number(cat.id));
                           return (
                             <div
                               key={cat.id}
-                              onClick={() => { setPdfFilters({...pdfFilters, catalog_id: cat.id}); setIsCatDropdownOpen(false); }}
-                              className="px-5 py-3 hover:bg-[#80000008] hover:text-[#800000] cursor-pointer border-b border-slate-50 last:border-0 flex items-center justify-between gap-2"
+                              onClick={() => {
+                                const cid = Number(cat.id);
+                                const cur = pdfFilters.catalog_ids || [];
+                                setPdfFilters({
+                                  ...pdfFilters,
+                                  catalog_ids: isChecked ? cur.filter(x => x !== cid) : [...cur, cid],
+                                });
+                              }}
+                              className={`px-5 py-3 hover:bg-[#80000008] hover:text-[#800000] cursor-pointer border-b border-slate-50 last:border-0 flex items-center justify-between gap-2 ${
+                                isChecked ? 'bg-[#80000005] text-[#800000]' : ''
+                              }`}
                             >
-                              <span className={`truncate ${empty ? 'text-slate-400' : ''}`}>{cat.name}</span>
-                              {/* الشارة تقول مسبقاً هل سينتج هذا الكتالوج كروتاً أم لا */}
-                              <span className={`shrink-0 text-[10px] font-black px-2 py-0.5 rounded-full ${
-                                empty ? 'bg-slate-100 text-slate-400' : 'bg-[#80000010] text-[#800000]'
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className={`truncate ${empty ? 'text-slate-400' : ''}`}>{cat.name}</span>
+                                <span className={`shrink-0 text-[10px] font-black px-2 py-0.5 rounded-full ${
+                                  empty ? 'bg-slate-100 text-slate-400' : 'bg-[#80000010] text-[#800000]'
+                                }`}>
+                                  {empty ? 'فارغ' : `${cat.in_stock_count} متوفر`}
+                                </span>
+                              </div>
+                              <span className={`w-4 h-4 shrink-0 rounded-md border flex items-center justify-center ${
+                                isChecked ? 'bg-[#800000] border-[#800000]' : 'border-slate-300'
                               }`}>
-                                {empty ? 'فارغ' : `${cat.in_stock_count} مقاس متوفر`}
+                                {isChecked && <CheckCircle2 size={12} className="text-white" strokeWidth={3} />}
                               </span>
                             </div>
                           );
@@ -946,6 +996,13 @@ useEffect(() => {
                           </div>
                         )}
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => setIsCatDropdownOpen(false)}
+                        className="w-full py-3 text-xs font-black text-[#800000] bg-[#80000006] hover:bg-[#8000000e] border-t border-slate-50 transition-colors"
+                      >
+                        تم
+                      </button>
                     </div>
                   )}
                 </div>
@@ -1041,6 +1098,16 @@ useEffect(() => {
           </div>
         </div>
       )}
+
+      <CatalogStoreProductsModal
+        isOpen={Boolean(storeProductsModalCatalog)}
+        catalog={storeProductsModalCatalog}
+        onClose={() => setStoreProductsModalCatalog(null)}
+        onSaveSuccess={() => {
+          setStoreProductsModalCatalog(null);
+          onRefresh?.();
+        }}
+      />
     </div>
   );
 };

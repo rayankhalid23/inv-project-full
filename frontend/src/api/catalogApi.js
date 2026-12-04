@@ -678,5 +678,36 @@ deleteMovement: async (movementId) => {
         throw error.response?.data?.detail || "حدث خطأ أثناء حذف الحركة.";
     }
 },
+
+// ========== ملحقات المتجر الإلكتروني (الكتالوجات والمنتجات) ==========
+toggleCatalogStoreVisibility: async (catalogId) => {
+    const response = await api.patch(`/catalogs/${catalogId}/toggle-store-visibility`);
+    return response.data;
+},
+
+getCatalogProductsStoreStatus: async (catalogId) => {
+    const response = await api.get(`/catalogs/${catalogId}/products-store-status`);
+    return response.data;
+},
+
+updateCatalogProductsStoreVisibility: async (catalogId, payload) => {
+    const response = await api.patch(`/catalogs/${catalogId}/products-store-visibility`, payload);
+    return response.data;
+},
+
+toggleProductStoreVisibility: async (productId) => {
+    const response = await api.patch(`/products/${productId}/toggle-store-visibility`);
+    return response.data;
+},
+
+getProductFaqs: async (productId) => {
+    const response = await api.get(`/products/${productId}/faqs`);
+    return response.data;
+},
+
+updateProductFaqs: async (productId, faqs) => {
+    const response = await api.put(`/products/${productId}/faqs`, { faqs });
+    return response.data;
+},
 };
 

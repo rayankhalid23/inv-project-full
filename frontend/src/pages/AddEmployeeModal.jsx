@@ -226,6 +226,7 @@ const AddEmployeeModal = ({ isOpen, onClose, onRefresh, initialData = null }) =>
                   className="w-full h-12 pr-11 pl-4 bg-slate-50 border-2 border-transparent rounded-2xl text-sm font-bold focus:bg-white focus:border-[#800000]/10 outline-none transition-all appearance-none cursor-pointer"
                 >
                   <option value="3">موظف</option>
+                  <option value="4">موظف توصيل</option>
                   {currentUser?.role_id === 1 && (
                     <>
                       <option value="2">مدير</option>

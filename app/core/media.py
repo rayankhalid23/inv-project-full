@@ -34,6 +34,8 @@ MEDIA_CATEGORIES = {
     "product": "products",
     "color": "colors",
     "qr": "qrcodes",
+    "logo": "logos",
+    "storefront": "storefront",
 }
 
 

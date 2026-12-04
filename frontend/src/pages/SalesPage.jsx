@@ -11,7 +11,7 @@ import {
   Copy, Check, User, Phone, MapPin, MessageSquare, X, 
   Minus, RefreshCw, Trash2, TrendingUp, ShieldCheck, Download,
   Loader2, ChevronDown, ChevronUp, ShoppingCart, FileText,
-  Hash, BadgeCheck, Info, Zap, Send, Sparkles
+  Hash, BadgeCheck, Info, Zap, Send, Sparkles, ArrowLeftRight, RotateCcw, Navigation, PauseCircle, Calendar
 } from 'lucide-react';
 
 import { fetchEmployeesApi } from '../api/userApi';
@@ -19,6 +19,9 @@ import { saveOfflineAction } from '../utils/idbStorage';
 import { isNetworkError } from '../utils/netErrors';
 import ProductPicker from '../components/products/ProductPicker';
 import DestinationPicker from '../components/sales/DestinationPicker';
+import SalesReturnExchangeModal from '../components/sales/SalesReturnExchangeModal';
+import DeliveredOrderSummary from '../components/sales/DeliveredOrderSummary';
+import { useAuth } from '../context/AuthContext';
 import { parseOrderDestination, matchDestinationToCatalog } from '../utils/darbDestination';
 import { FALLBACK_DARB_SERVICES, FALLBACK_DARB_CITIES } from '../constants/darbAssabilFallback';
 
@@ -41,6 +44,26 @@ const playScanBeep = (isSuccess = true) => {
 
 
 // تم إزالة ToastContainer المخصص — يتم استخدام react-hot-toast مباشرة لمنع ازدواجية نظام الإشعارات
+
+// ========= شارة حالة التوصيل الداخلي في لوحة المبيعات =========
+function DeliveryStatusBadge({ deliveryStatus }) {
+  if (!deliveryStatus) return null;
+  const map = {
+    assigned:         { label: 'بانتظار الاستلام', cls: 'bg-slate-100 text-slate-700 border-slate-200' },
+    picked_up:        { label: 'في الطريق',        cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+    on_hold:          { label: 'تحت الانتظار',     cls: 'bg-amber-50 text-amber-800 border-amber-300' },
+    delivered:        { label: 'تم التوصيل كامل',  cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+    partial_delivery: { label: 'تم التوصيل جزئي',  cls: 'bg-teal-50 text-teal-800 border-teal-200' },
+    cancelled:        { label: 'ملغي عند التوصيل', cls: 'bg-red-50 text-red-700 border-red-200' },
+  };
+  const cfg = map[deliveryStatus];
+  if (!cfg) return null;
+  return (
+    <span className={`text-[10px] px-2 py-0.5 rounded-full border font-bold ${cfg.cls}`}>
+      {cfg.label}
+    </span>
+  );
+}
 
 // ========= شارة حالة الطلب =========
 function StatusBadge({ status, className = '' }) {
@@ -88,13 +111,21 @@ function StatusIcon({ status }) {
 
 // ========= الصفحة الرئيسية =========
 export default function SalesPage() {
+  const { user } = useAuth();
+  const isAdmin = Number(user?.role_id) === 1;
 
   // ---- States الأساسية ----
   const [orders, setOrders]           = useState([]);
   const [isLoading, setIsLoading]     = useState(true);
+  const [isFetchingList, setIsFetchingList] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [inventoryStats, setInventoryStats] = useState(null);
+  const [orderCounts, setOrderCounts] = useState(null);
   const [showProductsSection, setShowProductsSection] = useState(true); // true تعني مفتوح بشكل افتراضي
+  const hasInitialLoadRef             = useRef(false);
+  const fetchSeqRef                   = useRef(0);
+  const countsSeqRef                  = useRef(0);
+  const dateInputRef                  = useRef(null);
 
   // ---- States للفلترة والبحث والتمرير اللانهائي ----
   const [searchQuery, setSearchQuery]       = useState('');
@@ -103,6 +134,7 @@ export default function SalesPage() {
   const [isLoadingMore, setIsLoadingMore]   = useState(false);
   const [activeFilter, setActiveFilter]     = useState('الكل');
   const [filterEmployee, setFilterEmployee] = useState('الكل');
+  const [filterDate, setFilterDate]         = useState('');
   const [employeesList, setEmployeesList]   = useState([]);
   const loadMoreRef                         = useRef(null);
   const loadingMoreRef                      = useRef(false);
@@ -162,8 +194,18 @@ export default function SalesPage() {
   // States مرحلة إسناد التوصيل
   const [deliveryAssignMethod, setDeliveryAssignMethod]   = useState('local'); // 'darb_assabil' | 'local'
   const [localDriverName, setLocalDriverName]             = useState('');
+  const [deliveryDrivers, setDeliveryDrivers]             = useState([]);
+  const [selectedDriverEmployeeId, setSelectedDriverEmployeeId] = useState('');
+  const [isReturnExchangeOpen, setIsReturnExchangeOpen]   = useState(false);
+  const [returnExchangeOrder, setReturnExchangeOrder]     = useState(null);
+  const [showReturnedItemsInDetail, setShowReturnedItemsInDetail] = useState(false);
+  const [showCustomerDetailsInDetail, setShowCustomerDetailsInDetail] = useState(false);
   const [isDarbModalOpen, setIsDarbModalOpen]             = useState(false);
   const [isSendingDarb, setIsSendingDarb]                 = useState(false);
+
+  useEffect(() => {
+    orderApi.getDeliveryDrivers().then(setDeliveryDrivers).catch(() => {});
+  }, []);
 
   // مرجع حي للوجهة المختارة — يمنع إعادة ضبطها بعد اكتمال جلب المدن
   const darbDestRef = useRef({ city: 'طرابلس', area: 'وسط المدينة' });
@@ -405,43 +447,77 @@ const handleScanProduct = async (barcodeValue) => {
     return () => clearTimeout(handler);
   }, [searchQuery]);
 
+  // ========= جلب عدادات الإحصائيات والفلاتر من السيرفر (لا تتصفر عند التنقل بين التبويبات أو البحث) =========
+  const fetchOrderCounts = useCallback(async () => {
+    const seq = ++countsSeqRef.current;
+    const employeeIdParam = filterEmployee !== 'الكل' ? Number(filterEmployee) : undefined;
+    const dateParam = filterDate || undefined;
+    const counts = await orderApi.getOrderSummaryCounts({
+      employee_id: employeeIdParam,
+      date_filter: dateParam,
+    });
+    if (seq === countsSeqRef.current && counts) {
+      setOrderCounts(counts);
+    }
+  }, [filterEmployee, filterDate]);
+
   // ========= جلب الطلبات من الـ API (أول 200 طلب مع دعم البحث والفلتر في السيرفر) =========
   const fetchOrders = useCallback(async (silent = false) => {
-    if (!silent) setIsLoading(true);
-    else setIsRefreshing(true);
+    const seq = ++fetchSeqRef.current;
+    if (!hasInitialLoadRef.current && !silent) {
+      setIsLoading(true);
+    } else if (silent) {
+      setIsRefreshing(true);
+    } else {
+      setIsFetchingList(true);
+    }
     try {
       const statusParam = activeFilter !== 'الكل' ? activeFilter : undefined;
       const searchParam = debouncedSearch || undefined;
+      const employeeIdParam = filterEmployee !== 'الكل' ? Number(filterEmployee) : undefined;
+      const dateParam = filterDate || undefined;
       const data = await orderApi.getOrders({
         skip: 0,
         limit: 200,
         status: statusParam,
         search: searchParam,
+        employee_id: employeeIdParam,
+        date_filter: dateParam,
       });
+      if (seq !== fetchSeqRef.current) return;
       const orderList = Array.isArray(data) ? data : [];
       setOrders(orderList);
       setHasMore(orderList.length >= 200);
+      hasInitialLoadRef.current = true;
     } catch (err) {
+      if (seq !== fetchSeqRef.current) return;
       showToast(typeof err === 'string' ? err : 'فشل تحميل الطلبات', 'error');
     } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
+      if (seq === fetchSeqRef.current) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+        setIsFetchingList(false);
+      }
     }
-  }, [activeFilter, debouncedSearch, showToast]);
+  }, [activeFilter, debouncedSearch, filterEmployee, filterDate, showToast]);
 
   // ========= جلب الدفعة التالية (200 طلب إضافي عند التمرير لأسفل) =========
   const loadMoreOrders = useCallback(async () => {
-    if (loadingMoreRef.current || !hasMore || isLoading) return;
+    if (loadingMoreRef.current || !hasMore || isLoading || isFetchingList) return;
     loadingMoreRef.current = true;
     setIsLoadingMore(true);
     try {
       const statusParam = activeFilter !== 'الكل' ? activeFilter : undefined;
       const searchParam = debouncedSearch || undefined;
+      const employeeIdParam = filterEmployee !== 'الكل' ? Number(filterEmployee) : undefined;
+      const dateParam = filterDate || undefined;
       const nextBatch = await orderApi.getOrders({
         skip: orders.length,
         limit: 200,
         status: statusParam,
         search: searchParam,
+        employee_id: employeeIdParam,
+        date_filter: dateParam,
       });
       const newOrders = Array.isArray(nextBatch) ? nextBatch : [];
       if (newOrders.length < 200) {
@@ -460,7 +536,7 @@ const handleScanProduct = async (barcodeValue) => {
       setIsLoadingMore(false);
       loadingMoreRef.current = false;
     }
-  }, [hasMore, isLoading, orders.length, activeFilter, debouncedSearch]);
+  }, [hasMore, isLoading, isFetchingList, orders.length, activeFilter, debouncedSearch, filterEmployee, filterDate]);
 
   // مراقبة التمرير اللانهائي (IntersectionObserver)
   useEffect(() => {
@@ -520,16 +596,24 @@ const handleScanProduct = async (barcodeValue) => {
   }, [fetchOrders]);
 
   useEffect(() => {
+    fetchOrderCounts();
+  }, [fetchOrderCounts]);
+
+  useEffect(() => {
     fetchInventoryStats();
     fetchEmployeesList();
     loadDarbDataIfNeeded();
-  }, [fetchInventoryStats, fetchEmployeesList, loadDarbDataIfNeeded]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  // تحديث تلقائي للقائمة كل 45 ث — يبقي جميع المستخدمين العاملين في نفس الوقت متزامنين
+  // تحديث تلقائي للقائمة والإحصائيات كل 45 ث — يبقي جميع المستخدمين العاملين في نفس الوقت متزامنين
   useEffect(() => {
-    const id = setInterval(() => fetchOrders(true), 45_000);
+    const id = setInterval(() => {
+      fetchOrders(true);
+      fetchOrderCounts();
+    }, 45_000);
     return () => clearInterval(id);
-  }, [fetchOrders]);
+  }, [fetchOrders, fetchOrderCounts]);
 
   // تحديث الطلب المفتوح تلقائياً إذا تغيّرت بياناته في الخادم أثناء عمل مستخدم آخر
   useEffect(() => { selectedOrderIdRef.current = selectedOrder?.id ?? null; }, [selectedOrder]);
@@ -592,18 +676,18 @@ const handleScanProduct = async (barcodeValue) => {
       // 1. مطابقة البحث: إذا كانت النتائج قادمة من السيرفر استناداً للبحث نعتبرها مطابقة، مع توفير فلترة لحظية أثناء الكتابة
       const matchSearch = !q || (debouncedSearch && q === debouncedSearch.toLowerCase()) || name.includes(q) || id.includes(q) || phones.includes(q);
       
-      // 2. 🔥 مطابقة الفلتر الذكي المحدث لحالة التوصيل الشاملة
+      // 2. 🔥 مطابقة الفلتر الذكي المحدث لحالة التوصيل الشاملة + تحت الانتظار
       let matchFilter = activeFilter === 'الكل' || order.status === activeFilter;
       if (activeFilter === 'تم اسناده للتوصيل') {
         matchFilter = order.status === 'تم اسناده للتوصيل' || order.status === 'جاري الشحن';
+      } else if (activeFilter === 'تحت الانتظار') {
+        matchFilter = order.delivery_status === 'on_hold';
       }
 
-      // 3. مطابقة الموظف
-      const matchEmployee = filterEmployee === 'الكل' || order.employee_name === filterEmployee;
-      
-      return matchSearch && matchFilter && matchEmployee;
+      // 3. فلترة الموظف والتاريخ تتم بدقة من السيرفر (مبيعات + مخزن + توصيل)
+      return matchSearch && matchFilter;
     });
-  }, [orders, searchQuery, debouncedSearch, activeFilter, filterEmployee]);
+  }, [orders, searchQuery, debouncedSearch, activeFilter]);
 
  
 
@@ -687,6 +771,7 @@ const handleScanProduct = async (barcodeValue) => {
       });
 
       setOrders(prev => prev.map(o => o.id === selectedOrder.id ? { ...o, status: arabicStatus } : o));
+      fetchOrderCounts();
     } catch (err) {
       playScanBeep(false);
       if (isNetworkError(err)) {
@@ -739,6 +824,7 @@ const handleScanProduct = async (barcodeValue) => {
         };
       });
       setOrders(prev => prev.map(o => o.id === selectedOrder.id ? { ...o, status: arabicStatus } : o));
+      fetchOrderCounts();
     } catch (err) {
       playScanBeep(false);
       if (isNetworkError(err)) {
@@ -857,6 +943,7 @@ const handleScanProduct = async (barcodeValue) => {
       resetCreateForm();
       
       if (typeof fetchInventoryStats === 'function') fetchInventoryStats();
+      fetchOrderCounts();
 
       // التنبيه الذكي للمستخدم
       if (newOrder.darb_shipment_warning) {
@@ -930,6 +1017,7 @@ const handleScanProduct = async (barcodeValue) => {
       } : o));
 
       setIsDarbModalOpen(false);
+      fetchOrderCounts();
       showToast('أوفلاين: تم حفظ شحنة درب السبيل محلياً! سيتم إرسالها تلقائياً عند الاتصال بالإنترنت 📡', 'warning', 6000);
       return;
     }
@@ -963,6 +1051,7 @@ const handleScanProduct = async (barcodeValue) => {
       } : o));
 
       setIsDarbModalOpen(false);
+      fetchOrderCounts();
     } catch (err) {
       if (isNetworkError(err)) {
         await saveOfflineAction(
@@ -983,6 +1072,7 @@ const handleScanProduct = async (barcodeValue) => {
           delivery_man_name: 'درب السبيل (بانتظار المزامنة ⏳)'
         } : o));
         setIsDarbModalOpen(false);
+      fetchOrderCounts();
         showToast('انقطع الاتصال: تم حفظ إسناد الشحنة لدرب السبيل محلياً وسيتم إرسالها تلقائياً 📡', 'warning', 6000);
         return;
       }
@@ -1138,6 +1228,7 @@ const updateEditVariantQty = (variantId, qty) => {
       setIsDetailOpen(false);
       setSelectedOrder(null);
       fetchInventoryStats();
+      fetchOrderCounts();
       showToast('تم إلغاء الطلب وإعادة الكميات للمخزون', 'warning');
     } catch (err) {
       if (isNetworkError(err)) {
@@ -1153,12 +1244,13 @@ const updateEditVariantQty = (variantId, qty) => {
   // ========= إسناد سائق توصيل خاص وتحديث الحالة إلى تم اسناده للتوصيل =========
   const handleAssignLocalDelivery = async () => {
     if (!selectedOrder) return;
-    if (!localDriverName.trim()) {
-      showToast('يرجى إدخال اسم السائق أو المندوب', 'error');
+    const chosenDriver = deliveryDrivers.find(d => String(d.id) === String(selectedDriverEmployeeId));
+    const driverName = (localDriverName.trim() || chosenDriver?.name || '').trim();
+    if (!driverName) {
+      showToast('يرجى اختيار موظف التوصيل أو إدخال اسم السائق', 'error');
       return;
     }
 
-    const driverName = localDriverName.trim();
     setIsAssigning(true);
 
     // دعم الأوفلاين: حفظ التغيير محلياً وتحديث الواجهة فوراً
@@ -1177,16 +1269,41 @@ const updateEditVariantQty = (variantId, qty) => {
       setOrders(prev => prev.map(o => o.id === selectedOrder.id ? { ...o, delivery_man_name: driverName, status: 'تم اسناده للتوصيل', shipping_provider: 'local' } : o));
       showToast('أوفلاين: تم حفظ إسناد الطلب محلياً! سيُزامن تلقائياً عند الاتصال 📡', 'warning');
       setLocalDriverName('');
+      setSelectedDriverEmployeeId('');
       return;
     }
 
     try {
-      const updated = await orderApi.assignDelivery(selectedOrder.id, driverName, 'توصيل خاص');
+      const updated = await orderApi.assignDelivery(
+        selectedOrder.id,
+        driverName,
+        'توصيل خاص',
+        selectedDriverEmployeeId ? Number(selectedDriverEmployeeId) : null
+      );
       const arabicStatus = mapStatusToArabic(updated.status) || 'تم اسناده للتوصيل';
-      setSelectedOrder(prev => ({ ...prev, delivery_man_name: driverName, status: arabicStatus, shipping_provider: 'local' }));
-      setOrders(prev => prev.map(o => o.id === (updated.id || selectedOrder.id) ? { ...o, delivery_man_name: driverName, status: arabicStatus, shipping_provider: 'local' } : o));
+      const newDelivStatus = selectedDriverEmployeeId
+        ? ((selectedOrder.order_kind === 'return') ? 'picked_up' : 'assigned')
+        : null;
+      setSelectedOrder(prev => ({
+        ...prev,
+        delivery_man_name: driverName,
+        delivery_employee_id: selectedDriverEmployeeId ? Number(selectedDriverEmployeeId) : prev.delivery_employee_id,
+        delivery_status: newDelivStatus || prev.delivery_status,
+        status: arabicStatus,
+        shipping_provider: 'local',
+      }));
+      setOrders(prev => prev.map(o => o.id === (updated.id || selectedOrder.id) ? {
+        ...o,
+        delivery_man_name: driverName,
+        delivery_status: newDelivStatus || o.delivery_status,
+        status: arabicStatus,
+        shipping_provider: 'local',
+      } : o));
       showToast('تم إسناد السائق وتحديث الحالة إلى "تم اسناده للتوصيل" بنجاح', 'success');
       setLocalDriverName('');
+      setSelectedDriverEmployeeId('');
+      orderApi.getDeliveryDrivers().then(setDeliveryDrivers).catch(() => {});
+      fetchOrderCounts();
     } catch (err) {
       if (isNetworkError(err)) {
         const saved = await saveOfflineAction(
@@ -1442,16 +1559,31 @@ const updateEditVariantQty = (variantId, qty) => {
   // ملاحظة: منطق بحث وفلترة وعرض المنتجات انتقل إلى
   // components/products/ProductPicker.jsx ليُستخدم هنا وفي البيع السريع معاً.
 
-  // ========= 2. حساب عدادات الفلاتر العلوية (مستقلة تماماً) =========
-  const filterCounts = useMemo(() => ({
-    'الكل':          orders.length,
-    'معلق':          orders.filter(o => o.status === 'معلق').length,
-    'قيد التجهيز':  orders.filter(o => o.status === 'قيد التجهيز').length,
-    'تم التجهيز':   orders.filter(o => o.status === 'تم التجهيز').length,
-    'تم اسناده للتوصيل': orders.filter(o => o.status === 'تم اسناده للتوصيل' || o.status === 'جاري الشحن').length,
-    'تم التوصيل':    orders.filter(o => o.status === 'تم التوصيل').length,
-    'ملغي':         orders.filter(o => o.status === 'ملغي').length,
-  }), [orders]); // <--- هنا تم إغلاق الدالة الثانية بنجاح!
+  // ========= 2. حساب عدادات الفلاتر العلوية (من عدادات السيرفر الثابتة حتى لا تتصفر عند تبديل الفلتر) =========
+  const filterCounts = useMemo(() => {
+    if (orderCounts) {
+      return {
+        'الكل':               orderCounts.total ?? 0,
+        'معلق':               orderCounts.pending ?? 0,
+        'قيد التجهيز':       orderCounts.in_preparation ?? 0,
+        'تم التجهيز':        orderCounts.prepared ?? 0,
+        'تم اسناده للتوصيل': orderCounts.shipped ?? 0,
+        'تحت الانتظار':      orderCounts.on_hold ?? 0,
+        'تم التوصيل':        orderCounts.delivered ?? 0,
+        'ملغي':              orderCounts.cancelled ?? 0,
+      };
+    }
+    return {
+      'الكل':          orders.length,
+      'معلق':          orders.filter(o => o.status === 'معلق').length,
+      'قيد التجهيز':  orders.filter(o => o.status === 'قيد التجهيز').length,
+      'تم التجهيز':   orders.filter(o => o.status === 'تم التجهيز').length,
+      'تم اسناده للتوصيل': orders.filter(o => o.status === 'تم اسناده للتوصيل' || o.status === 'جاري الشحن').length,
+      'تحت الانتظار': orders.filter(o => o.delivery_status === 'on_hold').length,
+      'تم التوصيل':    orders.filter(o => o.status === 'تم التوصيل').length,
+      'ملغي':         orders.filter(o => o.status === 'ملغي').length,
+    };
+  }, [orderCounts, orders]);
 
   // ========= واجهة التحميل =========
   if (isLoading) {
@@ -1474,87 +1606,117 @@ const updateEditVariantQty = (variantId, qty) => {
       <div className="max-w-7xl mx-auto p-4 md:p-6 space-y-6">
 
         {/* ===== Header ===== */}
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-slate-200 pb-5">
-          <div className="space-y-1">
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900">إدارة المبيعات والطلبات</h1>
-            <p className="text-xs text-slate-500 font-medium">
-              لوحة التحكم المركزية للطلبات — {orders.length} طلب مسجل في النظام
-            </p>
-          </div>
-          <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-200 pb-4">
+          <div className="flex items-center justify-between sm:justify-start gap-2.5">
+            <div className="space-y-0.5">
+              <h1 className="text-xl sm:text-2xl font-black tracking-tight text-slate-900">إدارة المبيعات والطلبات</h1>
+              <p className="text-xs text-slate-500 font-bold">
+                لوحة التحكم المركزية للطلبات — {orderCounts?.total ?? orders.length} طلب مسجل في النظام
+              </p>
+            </div>
             <button
-              onClick={() => fetchOrders(true)}
+              type="button"
+              onClick={() => {
+                fetchOrders(true);
+                fetchOrderCounts();
+              }}
               disabled={isRefreshing}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 transition-all shadow-sm"
+              title="تحديث"
+              className="h-10 w-10 shrink-0 inline-flex items-center justify-center rounded-xl bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 active:scale-95 transition-all shadow-sm"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-              تحديث
+              <RefreshCw className={`h-4 w-4 ${isRefreshing || isFetchingList ? 'animate-spin text-[#800000]' : ''}`} />
             </button>
-            {/* زر "الوصول السريع (بيع مباشر)" انتقل إلى زر المسح في الشريط
-                الجانبي ضمن تبويب "بيع" — ليكون كل ما يخص البيع في مكان واحد. */}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2 w-full sm:w-auto sm:min-w-[290px]">
             <button
+              type="button"
               onClick={openCreateOrderModal}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-[#800000] text-white hover:bg-[#660000] active:scale-95 transition-all shadow-sm shadow-[#800000]/20"
+              className="h-10 inline-flex items-center justify-center gap-1.5 px-3 sm:px-4 rounded-xl text-xs font-extrabold bg-[#800000] text-white hover:bg-[#660000] active:scale-95 transition-all shadow-sm shadow-[#800000]/20 whitespace-nowrap"
             >
-              <Plus className="h-4 w-4" />
+              <Plus className="h-4 w-4 shrink-0" />
               <span>طلب جديد</span>
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                if (availableProducts.length === 0) {
+                  orderApi.getAllProductsWithVariants().then(setAvailableProducts).catch(() => {});
+                }
+                setReturnExchangeOrder(null);
+                setIsReturnExchangeOpen(true);
+              }}
+              className="h-10 inline-flex items-center justify-center gap-1.5 px-3 sm:px-4 rounded-xl text-xs font-extrabold bg-sky-50/80 hover:bg-sky-100/80 text-sky-800 border border-sky-200 active:scale-95 transition-all shadow-sm whitespace-nowrap"
+            >
+              <ArrowLeftRight className="h-3.5 w-3.5 text-sky-600 shrink-0" />
+              <span>استبدال / راجع</span>
             </button>
           </div>
         </div>
 
-   {/* ===== إحصائيات الطلبيات والحالات اليومية المتزامنة فورياً (2 أعمدة و 2 صفوف على الهاتف) ===== */}
-   <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4 mb-6">
-          {[
-            { 
-              label: 'طلبات معلقة', 
-              value: statsData.pendingOrders, 
-              bg: 'bg-amber-50', 
-              text: 'text-amber-600', 
-              border: 'border-amber-200/80', 
-              icon: <Clock className="h-4 w-4 sm:h-5 sm:w-5" /> 
-            },
-            { 
-              label: 'قيد التجهيز', 
-              value: statsData.processingOrders, 
-              bg: 'bg-blue-50', 
-              text: 'text-blue-600', 
-              border: 'border-blue-200/80', 
-              icon: <PackageOpen className="h-4 w-4 sm:h-5 sm:w-5" /> 
-            },
-            { 
-              label: 'تم التجهيز', 
-              value: statsData.readyOrders, 
-              bg: 'bg-emerald-50', 
-              text: 'text-emerald-600', 
-              border: 'border-emerald-200/80', 
-              icon: <CheckCircle2 className="h-4 w-4 sm:h-5 sm:w-5" /> 
-            },
-            { 
-              label: 'تم اسناده للتوصيل', 
-              value: statsData.shippingOrders, 
-              bg: 'bg-purple-50', 
-              text: 'text-purple-600', 
-              border: 'border-purple-200/80', 
-              icon: <Truck className="h-4 w-4 sm:h-5 sm:w-5" /> 
-            },
-          ].map(({ label, value, bg, text, border, icon }) => (
-            <div 
-              key={label} 
-              className={`bg-white border ${border} p-3 sm:p-4 rounded-xl sm:rounded-2xl shadow-xs hover:shadow-md transition-all flex items-center justify-between gap-2`}
+        {/* ===== إحصائيات المبيعات (الخيار الأول: 3 شرائط متباعدة بأيقونات واضحة) ===== */}
+        {(() => {
+          const cntPending   = orderCounts ? (orderCounts.pending ?? 0) : orders.filter(o => o.status === 'معلق').length;
+          const cntPrep      = orderCounts ? (orderCounts.in_preparation ?? 0) : orders.filter(o => o.status === 'قيد التجهيز').length;
+          const cntReady     = orderCounts ? (orderCounts.prepared ?? 0) : orders.filter(o => o.status === 'تم التجهيز').length;
+
+          const cntAssigned  = orderCounts ? (orderCounts.assigned ?? 0) : orders.filter(o => (o.status === 'تم اسناده للتوصيل' || o.status === 'جاري الشحن') && o.delivery_status !== 'picked_up' && o.delivery_status !== 'on_hold').length;
+          const cntOnWay     = orderCounts ? (orderCounts.on_way ?? 0) : orders.filter(o => o.delivery_status === 'picked_up' && o.status !== 'تم التوصيل' && o.status !== 'ملغي').length;
+          const cntHold      = orderCounts ? (orderCounts.on_hold ?? 0) : orders.filter(o => o.delivery_status === 'on_hold').length;
+          const cntDelivered = orderCounts ? (orderCounts.delivered ?? 0) : orders.filter(o => o.status === 'تم التوصيل').length;
+
+          // فصل دقيق بدون تكرار عدّ: استبدال فقط | رواجع فقط | استبدال + راجع | ملغي
+          const cntExchange  = orderCounts ? (orderCounts.exchange ?? 0) : orders.filter(o => o.order_kind === 'exchange').length;
+          const cntReturn    = orderCounts ? (orderCounts.return ?? 0) : orders.filter(o => o.order_kind === 'return').length;
+          const cntMixed     = orderCounts ? (orderCounts.mixed ?? 0) : orders.filter(o => o.order_kind === 'mixed').length;
+          const cntCancelled = orderCounts ? (orderCounts.cancelled ?? 0) : orders.filter(o => o.status === 'ملغي').length;
+
+          const renderCell = (label, value, IconComp, iconBgCls, numCls, onClick) => (
+            <button
+              key={label}
+              type="button"
+              onClick={onClick}
+              className="px-2.5 sm:px-3.5 py-2.5 flex items-center justify-between gap-2 hover:bg-slate-50/90 transition-colors text-right min-w-0"
             >
-              <div className="space-y-0.5 sm:space-y-1 min-w-0">
-                <span className="text-[11px] sm:text-xs text-slate-500 font-semibold block truncate">{label}</span>
-                <div className={`text-lg sm:text-2xl font-black ${text} tracking-tight flex items-baseline gap-1`}>
-                  <span>{value}</span>
-                  <span className="text-[10px] sm:text-xs text-slate-400 font-normal">طلب</span>
-                </div>
+              <div className="flex items-center gap-2 min-w-0">
+                <span className={`w-7 h-7 rounded-xl flex items-center justify-center shrink-0 ${iconBgCls}`}>
+                  <IconComp className="w-3.5 h-3.5" />
+                </span>
+                <span className="text-[11px] sm:text-xs font-bold text-slate-700 truncate">{label}</span>
               </div>
-              <div className={`h-8 w-8 sm:h-10 sm:w-10 rounded-lg sm:rounded-xl ${bg} flex items-center justify-center shrink-0 ${text}`}>
-                {icon}
+              <span className={`font-mono tabular-nums text-sm sm:text-base font-black shrink-0 ${numCls}`}>
+                {value}
+              </span>
+            </button>
+          );
+
+          return (
+            <div className="space-y-2.5">
+              {/* السطر 1 (3 أعمدة): معلقة / قيد التجهيز / تم التجهيز */}
+              <div className="bg-white border border-slate-200/90 rounded-2xl shadow-xs overflow-hidden grid grid-cols-3 divide-x divide-x-reverse divide-slate-100">
+                {renderCell('معلقة', cntPending, Clock, 'bg-amber-50 text-amber-600', 'text-amber-600', () => setActiveFilter('معلق'))}
+                {renderCell('قيد التجهيز', cntPrep, PackageOpen, 'bg-blue-50 text-blue-600', 'text-blue-600', () => setActiveFilter('قيد التجهيز'))}
+                {renderCell('تم التجهيز', cntReady, CheckCircle2, 'bg-emerald-50 text-emerald-600', 'text-emerald-600', () => setActiveFilter('تم التجهيز'))}
+              </div>
+
+              {/* السطر 2 (4 أعمدة): تم الإسناد / في الطريق / انتظار / تم التوصيل */}
+              <div className="bg-white border border-slate-200/90 rounded-2xl shadow-xs overflow-hidden grid grid-cols-2 sm:grid-cols-4 divide-x divide-x-reverse divide-slate-100">
+                {renderCell('تم الإسناد', cntAssigned, Truck, 'bg-purple-50 text-purple-600', 'text-purple-600', () => setActiveFilter('تم اسناده للتوصيل'))}
+                {renderCell('في الطريق', cntOnWay, Navigation, 'bg-indigo-50 text-indigo-600', 'text-indigo-600', () => setActiveFilter('تم اسناده للتوصيل'))}
+                {renderCell('انتظار', cntHold, PauseCircle, 'bg-amber-50 text-amber-700', 'text-amber-700', () => setActiveFilter('تحت الانتظار'))}
+                {renderCell('تم التوصيل', cntDelivered, ShieldCheck, 'bg-emerald-50 text-emerald-700', 'text-emerald-700', () => setActiveFilter('تم التوصيل'))}
+              </div>
+
+              {/* السطر 3 (4 أعمدة): استبدال / رواجع / استبدال + راجع / ملغي */}
+              <div className="bg-white border border-slate-200/90 rounded-2xl shadow-xs overflow-hidden grid grid-cols-2 sm:grid-cols-4 divide-x divide-x-reverse divide-slate-100">
+                {renderCell('استبدال', cntExchange, ArrowLeftRight, 'bg-blue-50 text-blue-600', 'text-blue-600', () => setActiveFilter('الكل'))}
+                {renderCell('رواجع', cntReturn, RotateCcw, 'bg-orange-50 text-orange-600', 'text-orange-600', () => setActiveFilter('الكل'))}
+                {renderCell('استبدال + راجع', cntMixed, Layers, 'bg-violet-50 text-violet-600', 'text-violet-600', () => setActiveFilter('الكل'))}
+                {renderCell('ملغي', cntCancelled, X, 'bg-red-50 text-red-600', 'text-red-600', () => setActiveFilter('ملغي'))}
               </div>
             </div>
-          ))}
-        </div>
+          );
+        })()}
         {/* ===== البحث والفلترة ===== */}
         <div className="space-y-3 bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs">
           <div className="flex flex-col md:flex-row gap-3">
@@ -1577,26 +1739,86 @@ const updateEditVariantQty = (variantId, qty) => {
               )}
             </div>
 
-            <div className="w-full md:w-48 shrink-0 relative">
-              <div className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none">
-                <User className="h-4 w-4 text-slate-400" />
+            {/* فلتر الموظف + التاريخ (للأدمن فقط) في نفس السطر وبعمودين متساويين — بدون تاريخ يعرض كل طلبات الموظف */}
+            {isAdmin && (
+              <div className="grid grid-cols-2 gap-2 w-full md:w-auto md:min-w-[360px] shrink-0">
+                <div className="relative">
+                  <div className="absolute inset-y-0 right-0 pr-2.5 flex items-center pointer-events-none">
+                    <User className="h-4 w-4 text-slate-400" />
+                  </div>
+                  <select
+                    value={filterEmployee}
+                    onChange={(e) => setFilterEmployee(e.target.value)}
+                    className="block w-full h-10 pr-8 pl-2 border border-slate-200 rounded-xl text-xs bg-slate-50/70 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#800000]/10 focus:border-[#800000] transition-all text-slate-700 font-bold"
+                  >
+                    <option value="الكل">كل الموظفين</option>
+                    {employeesList.map(emp => (
+                      <option key={emp.id} value={String(emp.id)}>{emp.name}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="relative flex items-center h-10 border border-slate-200 rounded-xl bg-slate-50/70 focus-within:bg-white focus-within:ring-2 focus-within:ring-[#800000]/10 focus-within:border-[#800000] transition-all overflow-hidden">
+                  <div
+                    onClick={(e) => {
+                      const el = dateInputRef.current;
+                      if (!el) return;
+                      try {
+                        if (typeof el.showPicker === 'function') {
+                          el.showPicker();
+                        } else if (e.target !== el) {
+                          el.focus();
+                          el.click();
+                        }
+                      } catch {
+                        el.focus();
+                      }
+                    }}
+                    className="relative flex-1 min-w-0 h-full flex items-center gap-1.5 px-2.5 cursor-pointer select-none"
+                    title="تصفية حسب تاريخ محدد (اتركه فارغاً لعرض كل التواريخ)"
+                  >
+                    <Calendar className={`h-3.5 w-3.5 shrink-0 ${filterDate ? 'text-[#800000]' : 'text-slate-400'}`} />
+                    <span
+                      dir={filterDate ? 'ltr' : 'rtl'}
+                      className={`text-xs truncate ${
+                        filterDate
+                          ? 'font-mono font-bold text-slate-800'
+                          : 'font-bold text-slate-400'
+                      }`}
+                    >
+                      {filterDate || 'كل التواريخ'}
+                    </span>
+                    <input
+                      ref={dateInputRef}
+                      type="date"
+                      dir="ltr"
+                      value={filterDate}
+                      onChange={(e) => setFilterDate(e.target.value)}
+                      aria-label="تصفية حسب التاريخ"
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                    />
+                  </div>
+                  {filterDate && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setFilterDate('');
+                      }}
+                      className="no-tap-target relative z-10 shrink-0 h-full px-2 border-r border-slate-200 bg-slate-100/80 hover:bg-rose-50 hover:text-rose-600 text-slate-500 flex items-center justify-center transition-colors"
+                      title="مسح التاريخ (عرض الكل)"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
-              <select
-                value={filterEmployee}
-                onChange={(e) => setFilterEmployee(e.target.value)}
-                className="block w-full pr-10 pl-3 py-2.5 border border-slate-200 rounded-xl text-xs sm:text-sm bg-slate-50/70 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#800000]/10 focus:border-[#800000] transition-all text-slate-700 font-medium"
-              >
-                <option value="الكل">كل الموظفين</option>
-                {employeesList.map(emp => (
-                  <option key={emp.id} value={emp.name}>{emp.name}</option>
-                ))}
-              </select>
-            </div>
+            )}
           </div>
 
           {/* شريط تبويبات الحالات مع مسافات واضحة وتصميم مريح على الهاتف والديسكتوب */}
           <div className="flex gap-2 sm:gap-2.5 overflow-x-auto pb-1.5 pt-0.5 scrollbar-none items-center">
-            {['الكل', 'معلق', 'قيد التجهيز', 'تم التجهيز', 'تم اسناده للتوصيل', 'تم التوصيل', 'ملغي'].map(tab => {
+            {['الكل', 'معلق', 'قيد التجهيز', 'تم التجهيز', 'تم اسناده للتوصيل', 'تحت الانتظار', 'تم التوصيل', 'ملغي'].map(tab => {
               const isActive = activeFilter === tab;
               const count = filterCounts[tab] ?? 0;
               return (
@@ -1625,8 +1847,13 @@ const updateEditVariantQty = (variantId, qty) => {
         </div>
 
         {/* ===== قائمة الطلبات ===== */}
-        <div className="space-y-2">
-          {filteredOrders.length === 0 ? (
+        <div className={`space-y-2 transition-opacity duration-150 ${isFetchingList ? 'opacity-60 pointer-events-none' : 'opacity-100'}`}>
+          {isFetchingList && filteredOrders.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-10 text-center flex flex-col items-center gap-2.5">
+              <Loader2 className="h-6 w-6 animate-spin text-[#800000]" />
+              <p className="text-xs font-bold text-slate-500">جاري تحديث قائمة الطلبات...</p>
+            </div>
+          ) : filteredOrders.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-xl p-12 text-center flex flex-col items-center gap-3">
               <div className="h-12 w-12 rounded-full bg-slate-100 flex items-center justify-center text-slate-400">
                 <Package className="h-6 w-6" />
@@ -1648,11 +1875,22 @@ const updateEditVariantQty = (variantId, qty) => {
             </div>
           ) : (
             <>
-              {filteredOrders.map(order => (
+              {filteredOrders.map(order => {
+                const isReturn = order.order_kind === 'return';
+                const isExchange = order.order_kind === 'exchange';
+                const isMixed = order.order_kind === 'mixed';
+                const kindBorder = isReturn
+                  ? 'border-orange-200 border-r-4 border-r-orange-500 bg-orange-50/25'
+                  : isExchange
+                  ? 'border-blue-200 border-r-4 border-r-blue-500 bg-blue-50/20'
+                  : isMixed
+                  ? 'border-violet-200 border-r-4 border-r-violet-600 bg-violet-50/25'
+                  : 'border-slate-200 bg-white';
+                return (
               <div
                 key={order.id}
-                onClick={() => handleOpenDetail(order)}
-                className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-sm hover:shadow-md hover:border-slate-300 transition-all cursor-pointer active:scale-[0.998]"
+                onClick={() => { setShowReturnedItemsInDetail(false); setShowCustomerDetailsInDetail(false); handleOpenDetail(order); }}
+                className={`${kindBorder} border rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-sm hover:shadow-md hover:border-slate-300 transition-all cursor-pointer active:scale-[0.998]`}
               >
                 <div className="flex items-start gap-3">
                   <StatusIcon status={order.status} />
@@ -1662,6 +1900,27 @@ const updateEditVariantQty = (variantId, qty) => {
                       <span className="text-[10px] font-mono font-bold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
                         #{order.id}
                       </span>
+                      {isReturn && (
+                        <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-orange-100 text-orange-800 border border-orange-200">
+                          راجع
+                        </span>
+                      )}
+                      {isExchange && (
+                        <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 border border-blue-200">
+                          استبدال
+                        </span>
+                      )}
+                      {isMixed && (
+                        <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-violet-100 text-violet-800 border border-violet-200">
+                          استبدال وراجع
+                        </span>
+                      )}
+                      {order.parent_order_id && (
+                        <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                          الأصل #{order.parent_order_id}
+                        </span>
+                      )}
+                      <DeliveryStatusBadge deliveryStatus={order.delivery_status} />
                     </div>
                     <div className="flex items-center gap-3 text-xs text-slate-500">
                       {Array.isArray(order.customer_phones) && order.customer_phones[0] && (
@@ -1693,7 +1952,8 @@ const updateEditVariantQty = (variantId, qty) => {
                   </div>
                 </div>
               </div>
-            ))}
+                );
+              })}
 
             {/* مراقبة التمرير اللانهائي (Infinite Scroll Sentinel) */}
             <div ref={loadMoreRef} className="py-6 text-center">
@@ -2094,160 +2354,131 @@ const updateEditVariantQty = (variantId, qty) => {
             ) : (
               <div className="p-5 overflow-y-auto flex-1 space-y-5 text-right">
 
-                {/* بيانات العميل والشحن */}
-                <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                      <User className="h-4 w-4 text-[#800000]" /> بيانات العميل والشحن
-                    </h3>
-                    <button
-                      onClick={handleOpenEdit}
-                      className="text-[11px] font-bold text-[#800000] hover:underline flex items-center gap-0.5"
-                    >
-                      <Pencil className="h-3 w-3" /> تعديل
-                    </button>
+                {/* بيانات العميل والشحن (مخفية افتراضياً مع إمكانية الإظهار ليرى موظف المخزن المنتجات مباشرة) */}
+                <div className="bg-slate-50 rounded-xl border border-slate-200 overflow-hidden">
+                  <div
+                    onClick={() => setShowCustomerDetailsInDetail(v => !v)}
+                    className="p-3 flex items-center justify-between cursor-pointer hover:bg-slate-100/70 transition-colors"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <User className="h-4 w-4 text-[#800000] shrink-0" />
+                      <span className="text-xs font-bold text-slate-900 truncate">
+                        بيانات العميل والشحن — {selectedOrder.customer_name}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); handleOpenEdit(); }}
+                        className="text-[11px] font-bold text-[#800000] hover:underline flex items-center gap-0.5"
+                      >
+                        <Pencil className="h-3 w-3" /> تعديل
+                      </button>
+                      {showCustomerDetailsInDetail ? <ChevronUp className="h-4 w-4 text-slate-400" /> : <ChevronDown className="h-4 w-4 text-slate-400" />}
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-600">
-                    {/* اسم العميل */}
-                    <div className="flex items-center gap-1">
-                      <User className="h-3.5 w-3.5 text-slate-400" />
-                      <span className="font-medium">{selectedOrder.customer_name}</span>
-                    </div>
-
-                    {/* عنوان التوصيل */}
-                    <div className="flex items-center gap-1 sm:col-span-2">
-                      <MapPin className="h-3.5 w-3.5 text-slate-400 shrink-0" />
-                      <span>{selectedOrder.address || '—'}</span>
-                    </div>
-
-                    {/* إدارة نسخ أرقام الهواتف التفاعلية بلمسة واحدة */}
-                    <div className="sm:col-span-2 space-y-1">
-                      <span className="text-[10px] font-bold text-slate-400 block pr-1">أرقام الهواتف (اضغط على الرقم للنسخ):</span>
-                      <div className="flex flex-wrap gap-1.5">
-                        {Array.isArray(selectedOrder.customer_phones) ? (
-                          selectedOrder.customer_phones.map((phone, i) => (
-                            <button
-                              key={i}
-                              type="button"
-                              onClick={() => handleCopyToClipboard(phone, `تم نسخ الرقم: ${phone}`)}
-                              className="flex items-center gap-1 bg-white hover:bg-slate-100 border border-slate-200 px-2 py-1 rounded-lg transition-all shadow-sm text-slate-700 font-mono text-xs group active:scale-95"
-                            >
-                              <Phone className="h-3 w-3 text-[#800000]" />
-                              <span>{phone}</span>
-                              <Copy className="h-2.5 w-2.5 text-slate-400 opacity-60 group-hover:opacity-100 transition-all mr-0.5" />
-                            </button>
-                          ))
-                        ) : selectedOrder.customer_phones ? (
-                          <button
-                            type="button"
-                            onClick={() => handleCopyToClipboard(selectedOrder.customer_phones, 'تم نسخ رقم الهاتف')}
-                            className="flex items-center gap-1 bg-white hover:bg-slate-100 border border-slate-200 px-2 py-1 rounded-lg transition-all shadow-sm text-slate-700 font-mono text-xs group active:scale-95"
-                          >
-                            <Phone className="h-3 w-3 text-[#800000]" />
-                            <span>{selectedOrder.customer_phones}</span>
-                            <Copy className="h-2.5 w-2.5 text-slate-400 opacity-60 group-hover:opacity-100 transition-all mr-0.5" />
-                          </button>
-                        ) : (
-                          <span className="text-slate-400">—</span>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* حساب السوشيال ميديا مع زر نسخ الحساب المباشر */}
-                    {selectedOrder.social_media_source && (
-                      <div className="flex items-center justify-between gap-1 sm:col-span-2 text-[11px] text-slate-500 bg-white/60 border border-slate-200/40 rounded-lg p-1.5 pl-2 mt-1">
+                  {showCustomerDetailsInDetail && (
+                    <div className="px-4 pb-4 pt-2 border-t border-slate-200/70 space-y-2.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-600">
+                        {/* اسم العميل */}
                         <div className="flex items-center gap-1">
-                          <Hash className="h-3 w-3 text-slate-400" />
-                          <span>المصدر: <strong className="text-slate-700">{selectedOrder.social_media_source}</strong></span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleCopyToClipboard(selectedOrder.social_media_source, 'تم نسخ حساب السوشيال ميديا')}
-                          className="flex items-center gap-0.5 text-[10px] font-bold text-[#800000] hover:bg-[#800000]/5 px-2 py-1 rounded border border-[#800000]/10 transition-all active:scale-95 shrink-0"
-                        >
-                          <Copy className="h-2.5 w-2.5" /> نسخ
-                        </button>
-                      </div>
-                    )}
-
-                    {/* Meticulous Note Section */}
-                    {selectedOrder.notes && (
-                      <div className="flex items-start gap-1 sm:col-span-2 bg-amber-50/50 p-2 rounded border border-amber-100 text-amber-900 text-[11px]">
-                        <MessageSquare className="h-3.5 w-3.5 text-amber-600 shrink-0 mt-0.5" />
-                        <span><strong>ملاحظة:</strong> {selectedOrder.notes}</span>
-                      </div>
-                    )}
-
-                    {/* قسم تفاصيل الشحن وبوليصة درب السبيل */}
-                    <div className="sm:col-span-2 bg-slate-50/80 border border-slate-200/80 rounded-xl p-2.5 space-y-2 mt-1">
-                      <div className="flex items-center justify-between flex-wrap gap-2">
-                        <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
-                          <Truck className="h-3.5 w-3.5 text-[#800000]" />
-                          <span>طريقة الشحن والتوصيل:</span>
-                          {selectedOrder.shipping_provider === 'darb_assabil' ? (
-                            <span className="bg-amber-100 text-amber-800 text-[10px] px-2 py-0.5 rounded-full font-bold flex items-center gap-1 border border-amber-300">
-                              <Zap className="h-3 w-3 text-amber-600" />
-                              شركة درب السبيل
-                            </span>
-                          ) : (
-                            <span className="bg-slate-200 text-slate-700 text-[10px] px-2 py-0.5 rounded-full font-bold">
-                              توصيل محلي / خاص
-                            </span>
-                          )}
+                          <User className="h-3.5 w-3.5 text-slate-400" />
+                          <span className="font-medium">{selectedOrder.customer_name}</span>
                         </div>
 
-                        {!selectedOrder.tracking_number && (
-                          <button
-                            type="button"
-                            onClick={() => openDarbModalForOrder(selectedOrder)}
-                            className="flex items-center gap-1 bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-bold px-2.5 py-1 rounded-lg transition-all shadow-sm active:scale-95"
-                          >
-                            <Zap className="h-3 w-3 text-amber-600" />
-                            <span>إرسال لدرب السبيل</span>
-                          </button>
-                        )}
-                      </div>
+                        {/* عنوان التوصيل */}
+                        <div className="flex items-center gap-1 sm:col-span-2">
+                          <MapPin className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                          <span>{selectedOrder.address || '—'}</span>
+                        </div>
 
-                      {/* رقم التتبع والبوليصة إن وجد */}
-                      {selectedOrder.tracking_number ? (
-                        <div className="flex items-center justify-between bg-white border border-amber-200/80 rounded-lg p-2 text-xs">
-                          <div className="flex items-center gap-1.5">
-                            <BadgeCheck className="h-4 w-4 text-emerald-600" />
-                            <span className="text-slate-600 font-medium">رقم التتبع / البوليصة:</span>
-                            <span className="font-mono font-bold text-amber-900 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
-                              {selectedOrder.tracking_number}
-                            </span>
+                        {/* إدارة نسخ أرقام الهواتف التفاعلية بلمسة واحدة */}
+                        <div className="sm:col-span-2 space-y-1">
+                          <span className="text-[10px] font-bold text-slate-400 block pr-1">أرقام الهواتف (اضغط على الرقم للنسخ):</span>
+                          <div className="flex flex-wrap gap-1.5">
+                            {Array.isArray(selectedOrder.customer_phones) ? (
+                              selectedOrder.customer_phones.map((phone, i) => (
+                                <button
+                                  key={i}
+                                  type="button"
+                                  onClick={() => handleCopyToClipboard(phone, `تم نسخ الرقم: ${phone}`)}
+                                  className="flex items-center gap-1 bg-white hover:bg-slate-100 border border-slate-200 px-2 py-1 rounded-lg transition-all shadow-sm text-slate-700 font-mono text-xs group active:scale-95"
+                                >
+                                  <Phone className="h-3 w-3 text-[#800000]" />
+                                  <span>{phone}</span>
+                                  <Copy className="h-2.5 w-2.5 text-slate-400 opacity-60 group-hover:opacity-100 transition-all mr-0.5" />
+                                </button>
+                              ))
+                            ) : selectedOrder.customer_phones ? (
+                              <button
+                                type="button"
+                                onClick={() => handleCopyToClipboard(selectedOrder.customer_phones, 'تم نسخ رقم الهاتف')}
+                                className="flex items-center gap-1 bg-white hover:bg-slate-100 border border-slate-200 px-2 py-1 rounded-lg transition-all shadow-sm text-slate-700 font-mono text-xs group active:scale-95"
+                              >
+                                <Phone className="h-3 w-3 text-[#800000]" />
+                                <span>{selectedOrder.customer_phones}</span>
+                                <Copy className="h-2.5 w-2.5 text-slate-400 opacity-60 group-hover:opacity-100 transition-all mr-0.5" />
+                              </button>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => handleCopyToClipboard(selectedOrder.tracking_number, 'تم نسخ رقم تتبع الشحنة')}
-                            className="flex items-center gap-1 text-[10px] font-bold text-amber-700 hover:bg-amber-50 px-2 py-1 rounded border border-amber-200 transition-all active:scale-95"
-                          >
-                            <Copy className="h-3 w-3" />
-                            <span>نسخ</span>
-                          </button>
                         </div>
-                      ) : selectedOrder.shipping_provider === 'darb_assabil' ? (
-                        <div className="text-[11px] text-amber-700 bg-amber-50/70 p-1.5 rounded border border-amber-100 flex items-center gap-1">
-                          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                          <span>الشحنة معلقة أو لم يتم إصدار البوليصة بعد. يمكنك الضغط على الزر أعلاه لإعادة الإرسال.</span>
-                        </div>
-                      ) : null}
-                    </div>
-                  </div>
 
-                  {/* معلومات الموظفين والوقت */}
-                  <div className="border-t border-slate-200 pt-2 mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500">
-                    {selectedOrder.time_ago && <span>📅 {selectedOrder.time_ago}</span>}
-                    {selectedOrder.created_by_name && <span>👤 أنشأه: <strong>{selectedOrder.created_by_name}</strong></span>}
-                    {selectedOrder.inventory_employee_name && <span>📦 المخزن: <strong>{selectedOrder.inventory_employee_name}</strong></span>}
-                    {selectedOrder.delivery_man_name && <span>🚚 التوصيل: <strong>{selectedOrder.delivery_man_name}</strong></span>}
-                  </div>
+                        {/* حساب السوشيال ميديا مع زر نسخ الحساب المباشر */}
+                        {selectedOrder.social_media_source && (
+                          <div className="flex items-center justify-between gap-1 sm:col-span-2 text-[11px] text-slate-500 bg-white/60 border border-slate-200/40 rounded-lg p-1.5 pl-2 mt-1">
+                            <div className="flex items-center gap-1">
+                              <Hash className="h-3 w-3 text-slate-400" />
+                              <span>المصدر: <strong className="text-slate-700">{selectedOrder.social_media_source}</strong></span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyToClipboard(selectedOrder.social_media_source, 'تم نسخ حساب السوشيال ميديا')}
+                              className="flex items-center gap-0.5 text-[10px] font-bold text-[#800000] hover:bg-[#800000]/5 px-2 py-1 rounded border border-[#800000]/10 transition-all active:scale-95 shrink-0"
+                            >
+                              <Copy className="h-2.5 w-2.5" /> نسخ
+                            </button>
+                          </div>
+                        )}
+
+                      </div>
+
+                      {/* معلومات الموظفين والوقت */}
+                      <div className="border-t border-slate-200 pt-2 mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500">
+                        {selectedOrder.time_ago && <span>📅 {selectedOrder.time_ago}</span>}
+                        {selectedOrder.created_by_name && <span>👤 أنشأه: <strong>{selectedOrder.created_by_name}</strong></span>}
+                        {selectedOrder.inventory_employee_name && <span>📦 المخزن: <strong>{selectedOrder.inventory_employee_name}</strong></span>}
+                        {selectedOrder.delivery_man_name && <span>🚚 التوصيل: <strong>{selectedOrder.delivery_man_name}</strong></span>}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
-                {/* شريط تقدم التجهيز باللون البرغندي الفخم والأرقام الإنجليزية */}
-                {selectedOrder.total_ordered_qty != null && (
+                {/* ملاحظات الطلب — منفصلة عن بيانات العميل وتظهر مباشرة في تفاصيل الطلب */}
+                {(selectedOrder.notes || selectedOrder.customer?.notes) && (
+                  <div
+                    data-testid="order-notes-card"
+                    className="flex items-start gap-2.5 bg-amber-50 p-3.5 rounded-xl border border-amber-200 text-amber-950 shadow-sm"
+                  >
+                    <MessageSquare className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <span className="text-[11px] font-black text-amber-800 block">ملاحظات الطلب</span>
+                      <p className="text-xs font-bold text-amber-950 whitespace-pre-wrap break-words leading-relaxed">
+                        {selectedOrder.notes || selectedOrder.customer?.notes}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {/* عند حالة «تم التوصيل»: نعرض ملخص الطلب الدقيق (المنتجات + الرواجع بالأحمر + جداول الاستبدال) */}
+                {(selectedOrder.status === 'تم التوصيل' || selectedOrder.status === 'delivered') ? (
+                  <DeliveredOrderSummary order={selectedOrder} />
+                ) : (
+                  <>
+                {/* شريط تقدم التجهيز (يُخفى لطلب الراجع فقط لأنه لا توجد قطع تخرج من المخزن) */}
+                {selectedOrder.total_ordered_qty != null && selectedOrder.order_kind !== 'return' && (
                   <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-bold text-slate-700">تقدم التجهيز</span>
@@ -2267,105 +2498,137 @@ const updateEditVariantQty = (variantId, qty) => {
                   </div>
                 )}
 
-                {/* قسم المنتجات المضافة: زر الكاميرا المنفرد وجدول المنتجات المستقل */}
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-xs font-bold text-slate-900">المنتجات المضافة للطلب</h4>
-                    
-                    {/* زر فتح الكاميرا النظيف (بدون أي خانة إدخال يدوي بجانبه) */}
-                    <button
-                      type="button"
-                      onClick={() => setIsScannerOpen(true)}
-                      className="flex items-center gap-1.5 text-xs font-bold text-white bg-[#800000] hover:bg-[#660000] px-3 py-1.5 rounded-xl shadow-sm transition-all active:scale-95"
-                    >
-                      <Camera className="h-4 w-4" />
-                      <span>فتح كاميرا الباركود</span>
-                    </button>
-                  </div>
+                {/* قسم المنتجات: يفصل القطع المطلوب إخراجها من المخزن عن القطع الراجعة من العميل (مخفية افتراضياً لمنع اللخبطة) */}
+                {(() => {
+                  const allItems = selectedOrder.items || [];
+                  const outboundItems = allItems.filter(it => it.item_direction !== 'inbound_return');
+                  const inboundItems = allItems.filter(it => it.item_direction === 'inbound_return');
+                  const isReturnOnly = selectedOrder.order_kind === 'return';
 
-                 
-                         {/* جدول عرض المنتجات المضافة للطلب - المطور بالخصائص والصورة والأزرار اليدوية */}
-<div className="border border-slate-200 rounded-xl overflow-hidden bg-white shadow-sm">
-  {selectedOrder.items && selectedOrder.items.length > 0 ? (
-    <div className="divide-y divide-slate-100">
-      {selectedOrder.items.map((item, idx) => (
-        <div key={idx} className="p-3 flex items-center justify-between text-xs hover:bg-slate-50/80 transition-colors gap-2">
-          
-          {/* اليمين: الصورة + تفاصيل المنتج الأساسية والخيارات */}
-          <div className="flex items-center gap-2.5 flex-1 min-w-0">
-            {/* صورة المنتج */}
-            <div className="h-10 w-10 rounded-lg bg-slate-50 border border-slate-200 shrink-0 flex items-center justify-center overflow-hidden">
-              {item.image_url || item.product_image ? (
-                <img 
-                  src={item.image_url || item.product_image} 
-                  alt={item.product_name || item.name} 
-                  className="h-full w-full object-cover"
-                />
-              ) : (
-                <Package className="h-5 w-5 text-slate-300" />
-              )}
-            </div>
+                  return (
+                    <div className="space-y-3">
+                      {!isReturnOnly && (
+                        <>
+                          <div className="flex items-center justify-between">
+                            <h4 className="text-xs font-bold text-slate-900">
+                              {inboundItems.length > 0 ? 'المنتجات المطلوب إخراجها من المخزن (البديل)' : 'المنتجات المضافة للطلب'}
+                            </h4>
+                            <button
+                              type="button"
+                              onClick={() => setIsScannerOpen(true)}
+                              className="flex items-center gap-1.5 text-xs font-bold text-white bg-[#800000] hover:bg-[#660000] px-3 py-1.5 rounded-xl shadow-sm transition-all active:scale-95"
+                            >
+                              <Camera className="h-4 w-4" />
+                              <span>فتح كاميرا الباركود</span>
+                            </button>
+                          </div>
 
-            {/* تفاصيل الاسم، الـ SKU، اللون والمقاس */}
-            <div className="space-y-1 min-w-0 flex-1">
-              <span className="font-bold text-slate-800 block truncate">{item.product_name || item.name}</span>
-              
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-slate-500">
-                <span className="font-mono" dir="ltr">SKU: {item.sku || '—'}</span>
-                
-                {/* كبسولة اللون */}
-                {(item.color || item.product_color) && (
-                  <span className="bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded border border-slate-200">
-                    اللون: <strong>{item.color || item.product_color}</strong>
-                  </span>
+                          <div className="border border-slate-200 rounded-xl overflow-hidden bg-white shadow-sm">
+                            {outboundItems.length > 0 ? (
+                              <div className="divide-y divide-slate-100">
+                                {outboundItems.map((item, idx) => (
+                                  <div key={idx} className="p-3 flex items-center justify-between text-xs hover:bg-slate-50/80 transition-colors gap-2">
+                                    <div className="flex items-center gap-2.5 flex-1 min-w-0">
+                                      <div className="h-10 w-10 rounded-lg bg-slate-50 border border-slate-200 shrink-0 flex items-center justify-center overflow-hidden">
+                                        {item.image_url || item.product_image ? (
+                                          <img
+                                            src={item.image_url || item.product_image}
+                                            alt={item.product_name || item.name}
+                                            className="h-full w-full object-cover"
+                                          />
+                                        ) : (
+                                          <Package className="h-5 w-5 text-slate-300" />
+                                        )}
+                                      </div>
+                                      <div className="space-y-0.5 min-w-0 flex-1">
+                                        <span className="font-bold text-slate-800 block truncate">{item.product_name || item.name}</span>
+                                        <div className="text-[11px] font-bold text-slate-500">
+                                          {[item.size || item.product_size, item.color_name || item.color || item.product_color].filter(Boolean).join(' . ') || '—'}
+                                        </div>
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center gap-2.5 shrink-0">
+                                      <div className="text-left min-w-[55px]">
+                                        <span className="text-[10px] text-slate-400 block font-medium">تم مسحه</span>
+                                        <span className="font-mono font-bold text-slate-800 text-xs" dir="ltr">
+                                          {item.picked_quantity ?? 0} / {item.quantity ?? item.qty ?? 0}
+                                        </span>
+                                      </div>
+                                      {(() => {
+                                        const picked = item.picked_quantity ?? 0;
+                                        const total  = item.quantity ?? item.qty ?? 0;
+                                        const isDone = total > 0 && picked >= total;
+                                        return (
+                                          <button
+                                            type="button"
+                                            disabled={isScanning || isDone}
+                                            onClick={() => handleManualScan(item.variant_id)}
+                                            className="bg-[#800000]/5 hover:bg-[#800000] text-[#800000] hover:text-white disabled:opacity-40 disabled:hover:bg-[#800000]/5 disabled:hover:text-[#800000] disabled:cursor-not-allowed px-2.5 py-1.5 rounded-lg font-bold text-[11px] transition-all border border-[#800000]/10 active:scale-95 shadow-sm"
+                                          >
+                                            {isDone ? 'مكتمل ✓' : 'مسح يدوي'}
+                                          </button>
+                                        );
+                                      })()}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="p-6 text-center text-slate-400 text-xs">لا توجد منتجات مضافة لهذا الطلب.</div>
+                            )}
+                          </div>
+                        </>
+                      )}
+
+                      {/* القطع المرتجعة من الزبون — مخفية افتراضياً مع إمكانية الإظهار */}
+                      {inboundItems.length > 0 && (
+                        <div className="border border-orange-200 rounded-xl overflow-hidden bg-orange-50/20">
+                          <button
+                            type="button"
+                            onClick={() => setShowReturnedItemsInDetail(v => !v)}
+                            className="w-full px-3 py-2.5 flex items-center justify-between text-xs font-extrabold text-orange-800 hover:bg-orange-50/70 transition-colors"
+                          >
+                            <span>
+                              {isReturnOnly
+                                ? `تفاصيل القطع المرتجعة من الزبون (${inboundItems.length}) — مخفية افتراضياً`
+                                : `القطع التي سيردّها الزبون (${inboundItems.length}) — اضغط للإظهار`}
+                            </span>
+                            {showReturnedItemsInDetail ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                          </button>
+
+                          {showReturnedItemsInDetail && (
+                            <div className="divide-y divide-orange-100 bg-white border-t border-orange-200/70">
+                              {inboundItems.map((item, idx) => (
+                                <div key={idx} className="p-2.5 flex items-center justify-between text-xs gap-2">
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <div className="h-9 w-9 rounded-lg bg-slate-50 border border-slate-200 shrink-0 overflow-hidden flex items-center justify-center">
+                                      {item.image_url ? (
+                                        <img src={item.image_url} alt="" className="h-full w-full object-cover" />
+                                      ) : (
+                                        <Package className="h-4 w-4 text-slate-300" />
+                                      )}
+                                    </div>
+                                    <div className="min-w-0">
+                                      <div className="font-bold text-slate-800 truncate">{item.product_name}</div>
+                                      <div className="text-[10px] text-slate-500">
+                                        {[item.color_name, item.size].filter(Boolean).join(' • ')}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="text-left shrink-0 font-mono text-xs font-bold text-orange-700" dir="ltr">
+                                    × {item.quantity} ({Number(item.price_at_order || 0).toLocaleString('en-US')} د.ل)
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+                  </>
                 )}
-                
-                {/* كبسولة المقاس */}
-                {(item.size || item.product_size) && (
-                  <span className="bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded border border-slate-200">
-                    المقاس: <strong>{item.size || item.product_size}</strong>
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* اليسار: عداد الكميات المجهزة + زر المسح اليدوي المستقل */}
-          <div className="flex items-center gap-2.5 shrink-0">
-            {/* عداد الكمية */}
-            <div className="text-left min-w-[55px]">
-              <span className="text-[10px] text-slate-400 block font-medium">تم مسحه</span>
-              <span className="font-mono font-bold text-slate-800 text-xs" dir="ltr">
-                {item.picked_quantity ?? 0} / {item.quantity ?? item.qty ?? 0}
-              </span>
-            </div>
-
-            {/* زر مسح يدوي المخصص لكل سطر منتج منفرد */}
-            {(() => {
-              const picked = item.picked_quantity ?? 0;
-              const total  = item.quantity ?? item.qty ?? 0;
-              const isDone = total > 0 && picked >= total;
-              return (
-                <button
-                  type="button"
-                  disabled={isScanning || isDone}
-                  onClick={() => handleManualScan(item.variant_id)}
-                  className="bg-[#800000]/5 hover:bg-[#800000] text-[#800000] hover:text-white disabled:opacity-40 disabled:hover:bg-[#800000]/5 disabled:hover:text-[#800000] disabled:cursor-not-allowed px-2.5 py-1.5 rounded-lg font-bold text-[11px] transition-all border border-[#800000]/10 active:scale-95 shadow-sm"
-                >
-                  {isDone ? 'مكتمل ✓' : 'مسح يدوي'}
-                </button>
-              );
-            })()}
-          </div>
-
-        </div>
-      ))}
-    </div>
-  ) : (
-    <div className="p-6 text-center text-slate-400 text-xs">لا توجد منتجات مضافة لهذا الطلب.</div>
-  )}
-</div>
-                </div>
 
 
 
@@ -2478,23 +2741,39 @@ const updateEditVariantQty = (variantId, qty) => {
                       </div>
                     )}
 
-                    {/* محتوى خيار التوصيل الخاص / المحلي */}
+                    {/* محتوى خيار التوصيل الخاص / المحلي — يعتمد حصراً على قائمة موظفي التوصيل المسجلين */}
                     {deliveryAssignMethod === 'local' && (
                       <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2.5 text-xs">
                         <div className="space-y-1">
-                          <label className="font-bold text-slate-700 block">اسم السائق أو مندوب التوصيل <span className="text-red-500">*</span></label>
-                          <input
-                            type="text"
-                            placeholder="أدخل اسم السائق (مثال: أحمد، مندوب طرابلس...)"
-                            value={localDriverName}
-                            onChange={e => setLocalDriverName(e.target.value)}
-                            className="w-full p-2.5 border border-slate-300 bg-slate-50 focus:bg-white rounded-xl text-xs focus:outline-none focus:border-[#800000] focus:ring-1 focus:ring-[#800000] font-medium"
-                          />
+                          <label className="font-bold text-slate-700 block">
+                            اختيار موظف التوصيل <span className="text-red-500">*</span>
+                          </label>
+                          <select
+                            value={selectedDriverEmployeeId}
+                            onChange={e => {
+                              setSelectedDriverEmployeeId(e.target.value);
+                              const d = deliveryDrivers.find(x => String(x.id) === e.target.value);
+                              setLocalDriverName(d ? d.name : '');
+                            }}
+                            className="w-full p-2.5 border border-slate-300 bg-slate-50 focus:bg-white rounded-xl text-xs focus:outline-none focus:border-[#800000] font-bold text-slate-800"
+                          >
+                            <option value="">— اختر موظف التوصيل —</option>
+                            {deliveryDrivers.map(drv => (
+                              <option key={drv.id} value={drv.id}>
+                                {drv.name} ({drv.phone}) — {drv.active_orders_count} طلبية نشطة
+                              </option>
+                            ))}
+                          </select>
+                          {deliveryDrivers.length === 0 && (
+                            <p className="text-[11px] text-amber-700 font-bold pt-1">
+                              لا يوجد موظفو توصيل مسجلون بعد — أضف موظفاً برتبة «موظف توصيل» من صفحة الموظفين.
+                            </p>
+                          )}
                         </div>
                         <button
                           type="button"
                           onClick={handleAssignLocalDelivery}
-                          disabled={isAssigning || !localDriverName.trim()}
+                          disabled={isAssigning || !selectedDriverEmployeeId}
                           className="w-full bg-[#800000] hover:bg-[#660000] text-white font-bold py-2.5 rounded-xl transition-all flex items-center justify-center gap-2 shadow-md active:scale-95 disabled:opacity-50"
                         >
                           {isAssigning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Truck className="h-4 w-4" />}
@@ -2505,8 +2784,8 @@ const updateEditVariantQty = (variantId, qty) => {
                   </div>
                 )}
 
-                {/* إجمالي قيمة الطلب: باللون البرغندي الحاد الصريح وبالأرقام الإنجليزية المنسقة */}
-                {selectedOrder.total_price != null && (
+                {/* إجمالي قيمة الطلب (يُخفى في حالة تم التوصيل لأنه يظهر بدقة داخل DeliveredOrderSummary) */}
+                {selectedOrder.total_price != null && selectedOrder.status !== 'تم التوصيل' && selectedOrder.status !== 'delivered' && (
                   <div className="flex items-center justify-between p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm">
                     <span className="font-bold text-slate-700">إجمالي الطلب:</span>
                     <span className="font-black text-[#800000] text-base font-mono" dir="ltr">
@@ -2515,34 +2794,74 @@ const updateEditVariantQty = (variantId, qty) => {
                   </div>
                 )}
 
-                {/* الفوتر وأزرار التحكم: زر الإلغاء الموحد بالبرغندي والأيقونات التفاعلية */}
-                <div className="border-t border-slate-100 pt-4 flex items-center justify-between flex-wrap gap-2">
-                  {!(
+                {/* الفوتر وأزرار التحكم: متساوية الارتفاع والعرض ومرتبة على الهاتف والديسكتوب */}
+                {(() => {
+                  const canCancel = !(
                     selectedOrder.status === 'تم اسناده للتوصيل' ||
                     selectedOrder.status === 'جاري الشحن' ||
                     selectedOrder.status === 'shipped' ||
                     selectedOrder.status === 'تم التوصيل' ||
-                    selectedOrder.status === 'delivered'
-                  ) && (
-                    <button
-                      onClick={handleDeleteOrder}
-                      disabled={isDeleting}
-                      className="text-xs text-[#800000] hover:text-[#660000] font-bold border border-[#800000]/30 hover:bg-[#800000]/5 px-3 py-2 rounded-lg transition-all flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                      {isDeleting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-                      إلغاء الطلب
-                    </button>
-                  )}
+                    selectedOrder.status === 'delivered' ||
+                    selectedOrder.status === 'ملغي' ||
+                    selectedOrder.status === 'cancelled'
+                  );
+                  const canReturnExchange =
+                    selectedOrder.status === 'تم التوصيل' ||
+                    selectedOrder.status === 'تم اسناده للتوصيل' ||
+                    selectedOrder.status === 'تم التجهيز';
+                  const btnCount = 1 + (canCancel ? 1 : 0) + (canReturnExchange ? 1 : 0);
+                  const gridCls =
+                    btnCount === 1
+                      ? 'grid-cols-1'
+                      : btnCount === 2
+                      ? 'grid-cols-2'
+                      : 'grid-cols-2 sm:grid-cols-3';
 
-                  <button
-                    onClick={handleDownloadInvoice}
-                    disabled={isDownloading}
-                    className="text-xs font-bold border border-slate-300 px-3 py-2 rounded-lg hover:bg-slate-50 transition-all flex items-center gap-1 text-slate-600 disabled:opacity-50 mr-auto"
-                  >
-                    {isDownloading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                    تحميل الفاتورة
-                  </button>
-                </div>
+                  return (
+                    <div className={`border-t border-slate-100 pt-4 grid ${gridCls} gap-2`}>
+                      {canReturnExchange && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (availableProducts.length === 0) {
+                              orderApi.getAllProductsWithVariants().then(setAvailableProducts).catch(() => {});
+                            }
+                            setReturnExchangeOrder(selectedOrder);
+                            setIsReturnExchangeOpen(true);
+                          }}
+                          className="h-10 px-3 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 text-xs font-extrabold transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap active:scale-95"
+                        >
+                          <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" />
+                          <span>استبدال / استرجاع</span>
+                        </button>
+                      )}
+
+                      {canCancel && (
+                        <button
+                          type="button"
+                          onClick={handleDeleteOrder}
+                          disabled={isDeleting}
+                          className="h-10 px-3 rounded-xl text-xs text-[#800000] hover:text-[#660000] font-extrabold border border-[#800000]/30 bg-rose-50/40 hover:bg-[#800000]/10 transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed active:scale-95"
+                        >
+                          {isDeleting ? <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" /> : <Trash2 className="h-3.5 w-3.5 shrink-0" />}
+                          <span>إلغاء الطلب</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={handleDownloadInvoice}
+                        disabled={isDownloading}
+                        className={`h-10 px-3 rounded-xl text-xs font-extrabold border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50 active:scale-95 ${
+                          btnCount === 3 ? 'col-span-2 sm:col-span-1' : ''
+                        }`}
+                      >
+                        {isDownloading ? <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" /> : <Download className="h-3.5 w-3.5 shrink-0" />}
+                        <span>تحميل الفاتورة</span>
+                      </button>
+                    </div>
+                  );
+                })()}
 
               </div>
             )}
@@ -3243,6 +3562,22 @@ const updateEditVariantQty = (variantId, qty) => {
           </div>
         </div>
       )}
+
+      {/* نافذة إنشاء الاستبدال والاسترجاع عبر موظف المبيعات */}
+      <SalesReturnExchangeModal
+        isOpen={isReturnExchangeOpen}
+        onClose={() => {
+          setIsReturnExchangeOpen(false);
+          setReturnExchangeOrder(null);
+        }}
+        initialOrder={returnExchangeOrder}
+        availableProducts={availableProducts}
+        onSuccess={() => {
+          fetchOrders(true);
+          fetchOrderCounts();
+          setIsDetailOpen(false);
+        }}
+      />
 
     </div>
   );

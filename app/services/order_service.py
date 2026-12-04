@@ -14,7 +14,7 @@ from app.models.order import Order, OrderItem, OrderAction
 from app.models.user import User
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Optional , Dict , Tuple
 from sqlalchemy.orm import Session, joinedload, selectinload
 from fastapi import HTTPException, status
@@ -403,11 +403,12 @@ def process_qr_scan_logic(
             error_msg = f"المنتج غير مسجل في النظام (ID: {variant_id})" if variant_id else f"الكود الممسوح ({qr_code}) غير مسجل في النظام"
             raise HTTPException(status_code=404, detail=error_msg)
 
-        # 2. التحقق من انتماء المنتج للطلب (أولاً الأصناف التي لم يكتمل سحبها بعد)
+        # 2. التحقق من انتماء المنتج للطلب (القطع الصادرة من المخزن فقط — لا يُمسح inbound_return هنا)
         order_item = db.query(OrderItem).filter(
             OrderItem.order_id == order_id, 
             OrderItem.variant_id == variant.id,
             OrderItem.deleted_at.is_(None),
+            or_(OrderItem.item_direction.is_(None), OrderItem.item_direction != 'inbound_return'),
             OrderItem.picked_quantity < OrderItem.quantity
         ).with_for_update().first()
         
@@ -433,21 +434,27 @@ def process_qr_scan_logic(
 
         if order.status == 'pending':
             order.status = 'in_preparation'
+        # تسجيل موظف المخزن بمجرد مسح قطعة واحدة على الأقل
+        order.inventory_employee_id = user_id
 
-        # 4. التحقق من اكتمال كافة بنود الطلب
-        all_items = db.query(OrderItem).filter(OrderItem.order_id == order_id, OrderItem.deleted_at.is_(None)).all()
-        is_order_complete = all(item.picked_quantity >= item.quantity for item in all_items)
+        # 4. التحقق من اكتمال كافة بنود الطلب الصادرة فقط (استبعاد inbound_return حتى لا تُحسب كمبيعات جديدة!)
+        outbound_items = db.query(OrderItem).filter(
+            OrderItem.order_id == order_id,
+            OrderItem.deleted_at.is_(None),
+            or_(OrderItem.item_direction.is_(None), OrderItem.item_direction != 'inbound_return'),
+        ).all()
+        is_order_complete = all(item.picked_quantity >= item.quantity for item in outbound_items)
 
         if is_order_complete:
             affected_product_ids = set()
-            variant_ids = [item.variant_id for item in all_items]
+            variant_ids = [item.variant_id for item in outbound_items]
             variants_map = {
                 v.id: v for v in db.query(ProductVariant)
                 .filter(ProductVariant.id.in_(variant_ids))
                 .with_for_update()
                 .all()
             }
-            for item in all_items:
+            for item in outbound_items:
                 v = variants_map.get(item.variant_id)
                 if v:
                     v.quantity_reserved = max(0, (v.quantity_reserved or 0) - item.quantity)
@@ -595,32 +602,9 @@ def process_damage_logic(db: Session, qr_code: str, user_id: int, note: str = "�
     }
 
 def assign_delivery_logic(db: Session, order_id: int, delivery_data: DeliveryAssignRequest, user_id: int):
-    """إسناد شركة شحن وتحديث الحالة"""
-    db_order = db.get(Order, order_id)
-    if not db_order: 
-        raise HTTPException(status_code=404, detail="الطلب غير موجود")
-    
-    # تحديث معلومات التوصيل
-    db_order.delivery_info = f"{delivery_data.delivery_name} - {delivery_data.delivery_type}"
-    # تأكد أن 'shipped' مضافة في الـ ENUM الخاص بقاعدة البيانات قبل تنفيذ هذا السطر
-    db_order.status = "shipped" 
-
-    create_order_action_log(
-        db=db,
-        order_id=order_id,
-        user_id=user_id,
-        action_type="delivery_assigned",
-        details={"delivery_info": db_order.delivery_info, "company": delivery_data.delivery_name}
-    )
-    
-    try:
-        db.commit()
-        db.refresh(db_order)
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=f"فشل تحديث قاعدة البيانات: {str(e)}")
-        
-    return db_order
+    """إسناد شركة شحن أو موظف توصيل داخلي وتحديث الحالة"""
+    from app.services.delivery_service import assign_internal_delivery_logic
+    return assign_internal_delivery_logic(db=db, order_id=order_id, delivery_data=delivery_data, user_id=user_id)
 
 
 def create_darb_shipment_for_order_logic(db: Session, order_id: int, shipment_data: DarbShipmentCreateRequest, user_id: int):
@@ -736,7 +720,7 @@ def delete_order_logic(db: Session, order_id: int, user_id: int):
     يسمح بحذف الطلبات بمختلف الحالات (بما فيها المشحونة والجاهزة) 
     ويقوم بإعادة ضبط الكميات في المستودع بدقة تلقائياً.
     """
-    from datetime import datetime
+    from datetime import datetime, timedelta
     from fastapi import HTTPException
     from app.models.inventory import ProductVariant
     from app.models.order import OrderAction
@@ -761,9 +745,11 @@ def delete_order_logic(db: Session, order_id: int, user_id: int):
     try:
         affected_product_ids = set()
 
-        # 2. معالجة عناصر الطلب وعكس الكميات في المستودع
+        # 2. معالجة عناصر الطلب وعكس الكميات في المستودع (للقطع الصادرة فقط — القطع الراجعة inbound_return لم تُخصم من المخزن أصلاً!)
         for item in db_order.items:
             if item.deleted_at is not None:
+                continue
+            if (item.item_direction or 'outbound') == 'inbound_return':
                 continue
             variant = db.query(ProductVariant).filter(
                 ProductVariant.id == item.variant_id
@@ -1134,37 +1120,175 @@ def get_time_ago_ar(dt: datetime) -> str:
         return f"منذ {days} يوم"   
 
 
-def get_orders_comprehensive_logic(db: Session, skip: int = 0, limit: int = 100, status: Optional[str] = None, search: Optional[str] = None):
-    """جلب كافة الطلبات مع دعم فلترة متقدمة وتشكيل البيانات للوحة التحكم"""
+def _apply_employee_and_date_filter(
+    db: Session,
+    query,
+    employee_id: Optional[int] = None,
+    date_filter: Optional[str] = None,
+):
+    """تطبيق فلترة الموظف (مبيعات / مخزن / توصيل) والتاريخ (YYYY-MM-DD) بشكل موحّد."""
+    target_date = None
+    day_start = None
+    day_end = None
+    if date_filter and date_filter.strip():
+        try:
+            target_date = datetime.strptime(date_filter.strip(), "%Y-%m-%d").date()
+            day_start = datetime.combine(target_date, datetime.min.time())
+            day_end = day_start + timedelta(days=1)
+        except ValueError:
+            target_date = None
+
+    def _on_day(col):
+        return and_(col >= day_start, col < day_end)
+
+    if employee_id:
+        scan_subq = db.query(OrderAction.order_id).filter(
+            OrderAction.user_id == employee_id,
+            OrderAction.action_type.in_(('qr_scan_success', 'manual_scan')),
+            OrderAction.deleted_at.is_(None),
+        )
+        if target_date:
+            scan_subq = scan_subq.filter(_on_day(OrderAction.created_at))
+
+        emp_conds = [
+            and_(Order.created_by == employee_id, _on_day(Order.created_at)) if target_date else (Order.created_by == employee_id),
+            Order.id.in_(scan_subq),
+            and_(
+                Order.delivery_employee_id == employee_id,
+                or_(
+                    _on_day(Order.delivery_picked_up_at),
+                    _on_day(Order.delivery_completed_at),
+                    _on_day(Order.created_at),
+                ),
+            ) if target_date else (Order.delivery_employee_id == employee_id),
+        ]
+        if not target_date:
+            emp_conds.append(Order.inventory_employee_id == employee_id)
+        query = query.filter(or_(*emp_conds))
+    elif target_date:
+        action_date_subq = db.query(OrderAction.order_id).filter(
+            _on_day(OrderAction.created_at),
+            OrderAction.deleted_at.is_(None),
+        )
+        query = query.filter(
+            or_(
+                _on_day(Order.created_at),
+                _on_day(Order.delivery_picked_up_at),
+                _on_day(Order.delivery_completed_at),
+                Order.id.in_(action_date_subq),
+            )
+        )
+    return query
+
+
+def get_orders_summary_counts_logic(
+    db: Session,
+    employee_id: Optional[int] = None,
+    date_filter: Optional[str] = None,
+) -> Dict[str, int]:
+    """
+    حساب عدادات حالات الطلبات والإحصائيات مباشرة من قاعدة البيانات في استعلام واحد.
+    مقيدة بالموظف والتاريخ فقط (ولا تتأثر بفلتر الحالة أو البحث) حتى لا تتصفر
+    الإحصائيات أو عدادات الفلاتر عند التنقل بين التبويبات.
+    """
+    pending_vals = ('pending', 'معلق')
+    prep_vals = ('in_preparation', 'قيد التجهيز')
+    ready_vals = ('prepared', 'تم التجهيز')
+    shipped_vals = ('shipped', 'تم اسناده للتوصيل', 'جاري الشحن')
+    delivered_vals = ('delivered', 'تم التوصيل')
+    cancelled_vals = ('cancelled', 'ملغي')
+
+    q = db.query(
+        func.count(Order.id).label("total"),
+        func.coalesce(func.sum(case((Order.status.in_(pending_vals), 1), else_=0)), 0).label("pending"),
+        func.coalesce(func.sum(case((Order.status.in_(prep_vals), 1), else_=0)), 0).label("in_preparation"),
+        func.coalesce(func.sum(case((Order.status.in_(ready_vals), 1), else_=0)), 0).label("prepared"),
+        func.coalesce(func.sum(case((Order.status.in_(shipped_vals), 1), else_=0)), 0).label("shipped"),
+        func.coalesce(func.sum(case((
+            and_(
+                Order.status.in_(shipped_vals),
+                or_(Order.delivery_status.is_(None), ~Order.delivery_status.in_(('picked_up', 'on_hold'))),
+            ), 1), else_=0)), 0).label("assigned"),
+        func.coalesce(func.sum(case((
+            and_(
+                Order.delivery_status == 'picked_up',
+                or_(Order.status.is_(None), ~Order.status.in_(delivered_vals + cancelled_vals)),
+            ), 1), else_=0)), 0).label("on_way"),
+        func.coalesce(func.sum(case((Order.delivery_status == 'on_hold', 1), else_=0)), 0).label("on_hold"),
+        func.coalesce(func.sum(case((Order.status.in_(delivered_vals), 1), else_=0)), 0).label("delivered"),
+        func.coalesce(func.sum(case((Order.status.in_(cancelled_vals), 1), else_=0)), 0).label("cancelled"),
+        func.coalesce(func.sum(case((Order.order_kind == 'exchange', 1), else_=0)), 0).label("exchange"),
+        func.coalesce(func.sum(case((Order.order_kind == 'return', 1), else_=0)), 0).label("return_count"),
+        func.coalesce(func.sum(case((Order.order_kind == 'mixed', 1), else_=0)), 0).label("mixed"),
+    ).filter(Order.deleted_at.is_(None))
+
+    q = _apply_employee_and_date_filter(db, q, employee_id=employee_id, date_filter=date_filter)
+    row = q.one()
+
+    return {
+        "total": int(row.total or 0),
+        "pending": int(row.pending or 0),
+        "in_preparation": int(row.in_preparation or 0),
+        "prepared": int(row.prepared or 0),
+        "shipped": int(row.shipped or 0),
+        "assigned": int(row.assigned or 0),
+        "on_way": int(row.on_way or 0),
+        "on_hold": int(row.on_hold or 0),
+        "delivered": int(row.delivered or 0),
+        "cancelled": int(row.cancelled or 0),
+        "exchange": int(row.exchange or 0),
+        "return": int(row.return_count or 0),
+        "mixed": int(row.mixed or 0),
+    }
+
+
+def get_orders_comprehensive_logic(
+    db: Session,
+    skip: int = 0,
+    limit: int = 100,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    employee_id: Optional[int] = None,
+    date_filter: Optional[str] = None,
+):
+    """جلب كافة الطلبات مع دعم فلترة متقدمة (الحالة، تحت الانتظار، الموظف، التاريخ، البحث)"""
     
     # 1. بناء الاستعلام مع استبعاد المحذوفات وجلب كافة العلاقات اللازمة في ضربة واحدة لمنع مشكلة N+1
     query = db.query(Order).filter(Order.deleted_at.is_(None)).options(
         joinedload(Order.creator), # جلب بيانات الموظف (المستخدم الذي أنشأ الطلب)
+        joinedload(Order.inventory_employee),
+        joinedload(Order.delivery_employee), # موظف التوصيل الداخلي
         joinedload(Order.items).joinedload(OrderItem.variant).joinedload(ProductVariant.color), # لجلب صورة اللون
         joinedload(Order.items).joinedload(OrderItem.product) # لجلب صورة المنتج الأساسية
     )
     
-    # 2. الفلترة حسب الحالة (دعم الحالات بالعربية والإنجليزية)
+    # 2. الفلترة حسب الحالة (دعم الحالات بالعربية والإنجليزية + حالة تحت الانتظار)
     if status and status != 'الكل':
-        status_map = {
-            'pending': ['pending', 'معلق'],
-            'in_preparation': ['in_preparation', 'قيد التجهيز'],
-            'prepared': ['prepared', 'تم التجهيز'],
-            'shipped': ['shipped', 'تم اسناده للتوصيل', 'جاري الشحن'],
-            'delivered': ['delivered', 'تم التوصيل'],
-            'cancelled': ['cancelled', 'ملغي'],
-            'returned': ['returned', 'مرتجع بالكامل'],
-        }
-        equivalent = status_map.get(status)
-        if not equivalent:
-            for k, v in status_map.items():
-                if status in v:
-                    equivalent = v
-                    break
-        if equivalent:
-            query = query.filter(Order.status.in_(equivalent))
+        if status in ('on_hold', 'تحت الانتظار'):
+            query = query.filter(Order.delivery_status == 'on_hold')
         else:
-            query = query.filter(Order.status == status)
+            status_map = {
+                'pending': ['pending', 'معلق'],
+                'in_preparation': ['in_preparation', 'قيد التجهيز'],
+                'prepared': ['prepared', 'تم التجهيز'],
+                'shipped': ['shipped', 'تم اسناده للتوصيل', 'جاري الشحن'],
+                'delivered': ['delivered', 'تم التوصيل'],
+                'cancelled': ['cancelled', 'ملغي'],
+                'returned': ['returned', 'مرتجع بالكامل'],
+            }
+            equivalent = status_map.get(status)
+            if not equivalent:
+                for k, v in status_map.items():
+                    if status in v:
+                        equivalent = v
+                        break
+            if equivalent:
+                query = query.filter(Order.status.in_(equivalent))
+            else:
+                query = query.filter(Order.status == status)
+
+    # 2.5 فلترة دقيقة حسب الموظف (مبيعات / مخزن / توصيل) والتاريخ (YYYY-MM-DD)
+    query = _apply_employee_and_date_filter(db, query, employee_id=employee_id, date_filter=date_filter)
     
     # 3. نظام البحث المتقدم والشامل
     if search and search.strip():
@@ -1233,13 +1357,21 @@ def get_orders_comprehensive_logic(db: Session, skip: int = 0, limit: int = 100,
         status_with_progress = f"{order.status} ({total_picked}/{total_qty})" if total_qty > 0 else order.status
 
         # تجهيز اسم الموظف
-        employee_name = order.creator.name if order.creator else "غير معروف"
+        employee_name = (
+            order.creator.name
+            if order.creator
+            else ("المتجر الإلكتروني" if getattr(order, "order_source", None) == "storefront" else "غير معروف")
+        )
 
         # بناء القاموس النهائي لكل طلب
         result.append({
             "order_id": order.id,
             "customer_name": order.customer_name,
             "social_media_source": order.social_media_source,
+            "order_source": getattr(order, "order_source", None) or "pos",
+            "customer_city": getattr(order, "customer_city", None),
+            "customer_area": getattr(order, "customer_area", None),
+            "notes": order.notes,
             "customer_phones": order.customer_phones,
             "total_price": order.total_price,
             "status": order.status,
@@ -1250,7 +1382,15 @@ def get_orders_comprehensive_logic(db: Session, skip: int = 0, limit: int = 100,
             "shipping_provider": order.shipping_provider or "custom",
             "tracking_number": order.tracking_number,
             "shipment_id": order.shipment_id,
-            "delivery_info": order.delivery_info
+            "delivery_info": order.delivery_info,
+            "delivery_employee_id": order.delivery_employee_id,
+            "delivery_employee_name": order.delivery_employee.name if order.delivery_employee else None,
+            "delivery_status": order.delivery_status,
+            "delivery_note": order.delivery_note,
+            "order_kind": order.order_kind or "normal",
+            "parent_order_id": order.parent_order_id,
+            "delivery_fee": float(order.delivery_fee or 0),
+            "original_total_price": float(order.original_total_price) if order.original_total_price is not None else float(order.total_price or 0),
         })
 
     return result
@@ -1274,6 +1414,8 @@ def get_order_full_details_logic(db: Session, order_id: int):
     # 1. جلب الطلب مع كل العلاقات في استعلام واحد (Performance optimization)
     order = db.query(Order).options(
         joinedload(Order.creator),
+        joinedload(Order.inventory_employee),
+        joinedload(Order.delivery_employee),
         joinedload(Order.items).joinedload(OrderItem.product),
         joinedload(Order.items).joinedload(OrderItem.variant).joinedload(ProductVariant.color),
         joinedload(Order.actions).joinedload(OrderAction.user)
@@ -1282,14 +1424,23 @@ def get_order_full_details_logic(db: Session, order_id: int):
     if not order:
         return None
 
-    # 2. حساب إجمالي الكميات للمسح (Total Progress)
-    total_ordered = sum(item.quantity for item in order.items if item.deleted_at is None)
-    total_picked = sum(item.picked_quantity or 0 for item in order.items if item.deleted_at is None)
+    # 2. حساب إجمالي الكميات للمسح (القطع الصادرة فقط)
+    outbound_items = [item for item in order.items if item.deleted_at is None and (item.item_direction or "outbound") != "inbound_return"]
+    total_ordered = sum(item.quantity for item in outbound_items)
+    total_picked = sum(item.picked_quantity or 0 for item in outbound_items)
 
-    # 3. معالجة بيانات الموظفين (المنطق الشرطي لرجل التوصيل)
+    # 3. معالجة بيانات الموظفين: جمع أسماء كل موظفي المخزن الذين مسحوا قطعة واحدة على الأقل
+    scanner_names = []
+    for act in sorted(order.actions, key=lambda x: x.created_at or datetime.min):
+        if act.action_type in ("qr_scan_success", "manual_scan") and act.user and act.user.name:
+            if act.user.name not in scanner_names:
+                scanner_names.append(act.user.name)
+    if not scanner_names and order.inventory_employee and order.inventory_employee.name:
+        scanner_names.append(order.inventory_employee.name)
+
     personnel = {
         "created_by": order.creator.name if order.creator else "النظام",
-        "inventory_employee": "موظف المخزن" # يمكنك جلب اسمه بنفس طريقة الـ creator
+        "inventory_employee": "، ".join(scanner_names) if scanner_names else None,
     }
     
     # شرطك: لا يظهر رجل التوصيل إلا إذا كانت الحالة 'shipped'
@@ -1298,21 +1449,35 @@ def get_order_full_details_logic(db: Session, order_id: int):
     else:
         personnel["delivery_man"] = None
 
-    # 4. تجهيز قائمة المنتجات مع الصور والمسح الجزئي
+    # 4. تجهيز قائمة المنتجات مع الصور والمسح الجزئي وحساب المتبقي القابل للإرجاع
+    from app.services.delivery_service import get_already_returned_map
+    already_returned_map = get_already_returned_map(db, order.id)
+
     items_list = []
     for item in order.items:
         if item.deleted_at is not None:
             continue
         color_name = item.variant.color.color_name if item.variant and item.variant.color else None
         size_name = item.variant.size.name if item.variant and item.variant.size else None
-        
+        max_deliv = item.delivered_quantity if (item.delivered_quantity and item.delivered_quantity > 0) else item.quantity
+        prev_ret = already_returned_map.get(item.variant_id, 0)
+        remaining_ret = max(0, max_deliv - prev_ret)
+
         items_list.append({
+            "id": item.id,
+            "product_id": item.product_id,
             "product_name": item.product.name,
             "variant_id": item.variant_id,
             "color_name": color_name,
             "size": size_name,
             "quantity": item.quantity,
             "picked_quantity": item.picked_quantity or 0,
+            "delivered_quantity": item.delivered_quantity or 0,
+            "returned_quantity": item.returned_quantity or 0,
+            "remaining_returnable": remaining_ret,
+            "item_direction": item.item_direction or "outbound",
+            "allow_inspection": bool(item.allow_inspection),
+            "allow_try_on": bool(item.allow_try_on),
             "price": item.price_at_order,
             "image": get_item_image(item), # استخدام الدالة المساعدة
             "is_fully_picked": (item.picked_quantity or 0) >= item.quantity
@@ -1328,15 +1493,62 @@ def get_order_full_details_logic(db: Session, order_id: int):
             "details": action.details
         })
 
+    # 4.6. جلب الطلبات الفرعية المرتبطة (استبدال / استرجاع / مختلط) لعرض ملخص دقيق في حالة تم التوصيل
+    child_orders_db = (
+        db.query(Order)
+        .options(
+            joinedload(Order.items).joinedload(OrderItem.product),
+            joinedload(Order.items).joinedload(OrderItem.variant).joinedload(ProductVariant.color),
+            joinedload(Order.items).joinedload(OrderItem.variant).joinedload(ProductVariant.size),
+        )
+        .filter(Order.parent_order_id == order.id, Order.deleted_at.is_(None))
+        .order_by(Order.created_at.asc())
+        .all()
+    )
+    child_orders_list = []
+    for co in child_orders_db:
+        co_items = []
+        for ci in co.items:
+            if ci.deleted_at is not None:
+                continue
+            co_items.append({
+                "id": ci.id,
+                "product_id": ci.product_id,
+                "variant_id": ci.variant_id,
+                "product_name": ci.product.name if ci.product else "منتج",
+                "color_name": ci.variant.color.color_name if (ci.variant and ci.variant.color) else None,
+                "size": ci.variant.size.name if (ci.variant and ci.variant.size) else None,
+                "image": get_item_image(ci),
+                "quantity": ci.quantity,
+                "delivered_quantity": ci.delivered_quantity or 0,
+                "returned_quantity": ci.returned_quantity or 0,
+                "item_direction": ci.item_direction or "outbound",
+                "price": float(ci.price_at_order or 0),
+            })
+        child_orders_list.append({
+            "order_id": co.id,
+            "order_kind": co.order_kind or "normal",
+            "status": co.status,
+            "delivery_status": co.delivery_status,
+            "delivery_note": co.delivery_note,
+            "total_price": float(co.total_price or 0),
+            "created_at": co.created_at.isoformat() if co.created_at else None,
+            "items": co_items,
+        })
+
     # 5. تجميع الرد النهائي
     return {
         "order_id": order.id,
         "status": order.status,
+        "order_source": getattr(order, "order_source", None) or "pos",
+        "notes": order.notes,
         "time_ago": get_time_ago_ar(order.created_at),
         "customer": {
             "name": order.customer_name,
             "phones": order.customer_phones,
             "address": order.address,
+            "city": getattr(order, "customer_city", None),
+            "area": getattr(order, "customer_area", None),
             "source": order.social_media_source,
             "notes": order.notes
         },
@@ -1350,8 +1562,17 @@ def get_order_full_details_logic(db: Session, order_id: int):
         "shipping_provider": order.shipping_provider or "custom",
         "tracking_number": order.tracking_number,
         "shipment_id": order.shipment_id,
+        "delivery_employee_id": order.delivery_employee_id,
+        "delivery_employee_name": order.delivery_employee.name if order.delivery_employee else None,
+        "delivery_status": order.delivery_status,
+        "delivery_note": order.delivery_note,
+        "order_kind": order.order_kind or "normal",
+        "parent_order_id": order.parent_order_id,
+        "delivery_fee": float(order.delivery_fee or 0),
+        "original_total_price": float(order.original_total_price) if order.original_total_price is not None else float(order.total_price or 0),
         "items": items_list,
         "actions": actions_list,
+        "child_orders": child_orders_list,
         "summary": {
             "total_price": order.total_price,
             "total_items_count": len(order.items),
@@ -1377,7 +1598,7 @@ from app.models.user import User
 from fastapi import HTTPException
 import traceback
 import traceback
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timedelta
 from sqlalchemy import func, case, and_, or_
 from sqlalchemy.orm import Session
 from sqlalchemy import func, case, String
@@ -1758,108 +1979,151 @@ class OrderInvoiceService:
     def generate_order_pdf(cls, order_data):
         """
         order_data: القاموس الذي يخرج من دالة get_order_full_details_logic
+        يدعم بدقة الطلبات العادية وطلبات الاستبدال والاسترجاع والاستبدال+الاسترجاع.
         """
         buffer = io.BytesIO()
-        
-        # تقدير الارتفاع بناءً على عدد المنتجات (تقريباً 30mm لكل منتج + 100mm للهيدر والفوتر)
-        estimated_height = 100 * mm + (len(order_data['items']) * 25 * mm)
+        order_kind = order_data.get("order_kind") or "normal"
+        parent_id = order_data.get("parent_order_id")
+        all_items = order_data.get("items") or []
+        outbound_items = [it for it in all_items if (it.get("item_direction") or "outbound") != "inbound_return"]
+        inbound_items = [it for it in all_items if (it.get("item_direction") or "outbound") == "inbound_return"]
+
+        extra_section_mm = 15 if (outbound_items and inbound_items) else 0
+        estimated_height = (115 + extra_section_mm) * mm + (len(all_items) * 24 * mm)
         custom_size = (cls.PAGE_WIDTH, estimated_height)
-        
+
         c = canvas.Canvas(buffer, pagesize=custom_size)
         width, height = custom_size
 
-        # --- 1. الهيدر (خلفية عنابي وشعار بيلاجو) ---
+        # --- 1. الهيدر ---
         c.setFillColor(MAROON_COLOR)
         c.rect(0, height - 25*mm, width, 25*mm, fill=1, stroke=0)
-        
+
         c.setFillColor(colors.white)
         c.setFont("Helvetica-Bold", 18)
         c.drawCentredString(width/2, height - 12*mm, "BELLAGIO")
+        subtitle_map = {
+            "return": "RETURN RECEIPT",
+            "exchange": "EXCHANGE SLIP",
+            "mixed": "EXCHANGE & RETURN SLIP",
+        }
         c.setFont("Helvetica", 8)
-        c.drawCentredString(width/2, height - 18*mm, "PREMIUM DELIVERY SLIP")
+        c.drawCentredString(width/2, height - 18*mm, subtitle_map.get(order_kind, "PREMIUM DELIVERY SLIP"))
 
-        # --- 2. بيانات العميل (محاذاة لليمين) ---
+        # --- 2. بيانات العميل ---
         y = height - 32*mm
         c.setFillColor(colors.black)
-        
-        # رقم الطلب (كبير وواضح لرجل التوصيل)
-        c.setFont(ARABIC_FONT, 12)
-        c.drawRightString(width - 5*mm, y, format_ar(f"رقم الطلب: #{order_data['order_id']}"))
-        
+
+        kind_ar = {
+            "return": "فاتورة استرجاع",
+            "exchange": "فاتورة استبدال",
+            "mixed": "استبدال واسترجاع",
+        }.get(order_kind, "رقم الطلب")
+        title_line = f"{kind_ar}: #{order_data['order_id']}"
+        if parent_id:
+            title_line += f" (الأصل #{parent_id})"
+
+        c.setFont(ARABIC_FONT, 11)
+        c.drawRightString(width - 5*mm, y, format_ar(title_line))
+
         y -= 7*mm
         c.setFont(ARABIC_FONT, 10)
         c.drawRightString(width - 5*mm, y, format_ar(f"العميل: {order_data['customer']['name']}"))
-        
+
+        phones_raw = order_data['customer'].get('phones')
+        phones_str = " / ".join(phones_raw) if isinstance(phones_raw, list) else str(phones_raw or "")
         y -= 6*mm
-        c.drawRightString(width - 5*mm, y, format_ar(f"الهاتف: {order_data['customer']['phones']}"))
-        
+        c.drawRightString(width - 5*mm, y, format_ar(f"الهاتف: {phones_str}"))
+
         y -= 6*mm
-        # العنوان (دعم الالتفاف البسيط أو تصغير الخط)
         c.setFont(ARABIC_FONT, 9)
         c.drawRightString(width - 5*mm, y, format_ar(f"العنوان: {order_data['customer']['address']}"))
-        
+
         y -= 8*mm
         c.setLineWidth(0.1)
-        c.line(5*mm, y, width - 5*mm, y) # خط فاصل
+        c.line(5*mm, y, width - 5*mm, y)
 
-        # --- 3. جدول المنتجات ---
-        y -= 7*mm
-        c.setFont(ARABIC_FONT, 9)
-        c.drawRightString(width - 5*mm, y, format_ar("المنتجات:"))
-        y -= 5*mm
-
-        for item in order_data['items']:
-            # إطار خفيف لكل منتج
-            c.setStrokeColor(colors.lightgrey)
-            c.roundRect(4*mm, y - 20*mm, width - 8*mm, 18*mm, 2, stroke=1, fill=0)
-            
-            # صورة المنتج (على اليسار)
-            img_path = get_abs_img_path(item['image'])
-            if img_path:
-                try:
-                    c.drawImage(img_path, 5*mm, y - 18*mm, width=15*mm, height=15*mm, preserveAspectRatio=True)
-                except:
-                    pass
-
-            # تفاصيل المنتج (على اليمين)
+        def draw_items_section(section_title, items_list, sign_prefix="", is_inbound=False):
+            nonlocal y
+            y -= 7*mm
             c.setFillColor(colors.black)
-            c.setFont(ARABIC_FONT, 8)
-            # اسم المنتج
-            p_name = item['product_name'][:30] + ".." if len(item['product_name']) > 30 else item['product_name']
-            c.drawRightString(width - 7*mm, y - 5*mm, format_ar(p_name))
-            
-            # الكمية والسعر
-            detail_str = f"الكمية: {item['quantity']} | السعر: {item['price']} LYD"
-            c.setFont(ARABIC_FONT, 7)
-            c.drawRightString(width - 7*mm, y - 10*mm, format_ar(detail_str))
-            
-            # الإجمالي الفرعي للمنتج
-            subtotal = item['quantity'] * item['price']
-            c.setFont("Helvetica-Bold", 8)
-            c.drawRightString(width - 7*mm, y - 16*mm, f"Total: {subtotal} LYD")
-            
-            y -= 22*mm
-            
-            # التحقق من نهاية الصفحة
-            if y < 20*mm:
-                c.showPage()
-                y = height - 20*mm
+            c.setFont(ARABIC_FONT, 9)
+            c.drawRightString(width - 5*mm, y, format_ar(section_title))
+            y -= 5*mm
 
-        # --- 4. الملخص النهائي (Total) ---
+            is_partial = order_data.get("delivery_status") == "partial_delivery"
+
+            for item in items_list:
+                c.setStrokeColor(colors.lightgrey)
+                c.roundRect(4*mm, y - 20*mm, width - 8*mm, 18*mm, 2, stroke=1, fill=0)
+
+                img_path = get_abs_img_path(item.get('image'))
+                if img_path:
+                    try:
+                        c.drawImage(img_path, 5*mm, y - 18*mm, width=15*mm, height=15*mm, preserveAspectRatio=True)
+                    except Exception:
+                        pass
+
+                c.setFillColor(colors.black)
+                c.setFont(ARABIC_FONT, 8)
+                p_name = item['product_name'][:28] + ".." if len(item['product_name']) > 28 else item['product_name']
+                c.drawRightString(width - 7*mm, y - 5*mm, format_ar(p_name))
+
+                # حساب الكمية الفعلية في الفاتورة (يراعي التوصيل الجزئي بدقة)
+                if is_partial:
+                    effective_qty = int(item.get('returned_quantity') or 0) if is_inbound else int(item.get('delivered_quantity') or 0)
+                else:
+                    effective_qty = int(item.get('quantity') or 0)
+
+                variant_parts = [p for p in [item.get('size'), item.get('color_name')] if p]
+                variant_lbl = " . ".join(variant_parts)
+                qty_lbl = f"المستلم: {effective_qty}/{item['quantity']}" if (is_partial and not is_inbound) else f"الكمية: {effective_qty}"
+                detail_str = f"{variant_lbl} | {qty_lbl} | {item['price']} LYD" if variant_lbl else f"{qty_lbl} | السعر: {item['price']} LYD"
+                c.setFont(ARABIC_FONT, 7)
+                c.drawRightString(width - 7*mm, y - 10*mm, format_ar(detail_str))
+
+                subtotal = float(effective_qty) * float(item['price'])
+                c.setFont("Helvetica-Bold", 8)
+                c.drawRightString(width - 7*mm, y - 16*mm, f"{sign_prefix}{subtotal:.2f} LYD")
+
+                y -= 22*mm
+                if y < 22*mm:
+                    c.showPage()
+                    y = height - 20*mm
+
+        # --- 3. جدول المنتجات (مفصول بوضوح بين الصادر والراجع) ---
+        if order_kind == "normal":
+            draw_items_section("المنتجات:", all_items, "", is_inbound=False)
+        else:
+            if outbound_items:
+                draw_items_section("المنتجات البديلة (الصادرة):", outbound_items, "+", is_inbound=False)
+            if inbound_items:
+                draw_items_section("المنتجات المرتجعة (من العميل):", inbound_items, "-", is_inbound=True)
+
+        # --- 4. الملخص النهائي (الصافي بدقة) ---
         y -= 5*mm
         c.setFillColor(MAROON_COLOR)
         c.rect(4*mm, y - 12*mm, width - 8*mm, 10*mm, fill=1, stroke=0)
-        
+
+        net_total = float(order_data['summary']['total_price'] or 0)
+        if order_kind == "normal":
+            total_text = f"إجمالي الطلب: {net_total:.2f} LYD"
+        elif net_total > 0:
+            total_text = f"الصافي (يدفع العميل): +{net_total:.2f} LYD"
+        elif net_total < 0:
+            total_text = f"الصافي (يُردّ للعميل): -{abs(net_total):.2f} LYD"
+        else:
+            total_text = "تبديل متساوي: 0.00 LYD"
+
         c.setFillColor(colors.white)
-        c.setFont(ARABIC_FONT, 11)
-        c.drawRightString(width - 10*mm, y - 8*mm, format_ar(f"إجمالي الطلب: {order_data['summary']['total_price']} LYD"))
+        c.setFont(ARABIC_FONT, 10)
+        c.drawRightString(width - 8*mm, y - 8*mm, format_ar(total_text))
 
         # --- 5. تذييل الإيصال ---
         y -= 20*mm
         c.setFillColor(colors.grey)
         c.setFont(ARABIC_FONT, 7)
         c.drawCentredString(width/2, y, format_ar("شكراً لتبضعكم من بيلاجو"))
-        
 
         c.save()
         buffer.seek(0)

@@ -98,19 +98,66 @@ def init_db():
 
         Base.metadata.create_all(bind=engine)
 
-        # التأكد من وجود أعمدة الشحن الجديدة في جدول orders تلقائياً
+        # التأكد من وجود أعمدة الشحن والتوصيل والاستبدال الجديدة في جدول orders و order_items تلقائياً
         with engine.connect() as conn:
-            columns_to_add = [
+            order_columns_to_add = [
                 ("shipping_provider", "VARCHAR(50) DEFAULT 'custom' NULL"),
                 ("tracking_number", "VARCHAR(100) NULL"),
-                ("shipment_id", "VARCHAR(100) NULL")
+                ("shipment_id", "VARCHAR(100) NULL"),
+                ("delivery_employee_id", "INT NULL"),
+                ("delivery_status", "VARCHAR(30) NULL"),
+                ("delivery_note", "TEXT NULL"),
+                ("delivery_picked_up_at", "TIMESTAMP NULL"),
+                ("delivery_completed_at", "TIMESTAMP NULL"),
+                ("customer_latitude", "DECIMAL(10,7) NULL"),
+                ("customer_longitude", "DECIMAL(10,7) NULL"),
+                ("order_kind", "VARCHAR(20) DEFAULT 'normal' NULL"),
+                ("parent_order_id", "INT NULL"),
+                ("original_total_price", "DECIMAL(12,2) NULL"),
+                ("delivery_fee", "DECIMAL(12,2) DEFAULT 0.00 NULL"),
+                ("order_source", "VARCHAR(50) DEFAULT 'pos' NOT NULL"),
+                ("idempotency_key", "VARCHAR(64) NULL"),
+                ("customer_city", "VARCHAR(100) NULL"),
+                ("customer_area", "VARCHAR(255) NULL"),
             ]
-            for col_name, col_type in columns_to_add:
+            for col_name, col_type in order_columns_to_add:
                 try:
                     conn.execute(text(f"ALTER TABLE orders ADD COLUMN {col_name} {col_type}"))
                     conn.commit()
                 except Exception:
-                    # العمود موجود مسبقاً، تجاهل
+                    pass
+
+            item_columns_to_add = [
+                ("delivered_quantity", "INT DEFAULT 0 NULL"),
+                ("returned_quantity", "INT DEFAULT 0 NULL"),
+                ("item_direction", "VARCHAR(20) DEFAULT 'outbound' NULL"),
+            ]
+            for col_name, col_type in item_columns_to_add:
+                try:
+                    conn.execute(text(f"ALTER TABLE order_items ADD COLUMN {col_name} {col_type}"))
+                    conn.commit()
+                except Exception:
+                    pass
+
+            catalog_columns_to_add = [
+                ("show_in_store", "TINYINT(1) DEFAULT 1 NOT NULL"),
+            ]
+            for col_name, col_type in catalog_columns_to_add:
+                try:
+                    conn.execute(text(f"ALTER TABLE catalogs ADD COLUMN {col_name} {col_type}"))
+                    conn.commit()
+                except Exception:
+                    pass
+
+            product_columns_to_add = [
+                ("show_in_store", "TINYINT(1) DEFAULT 1 NOT NULL"),
+                ("faqs", "JSON NULL"),
+            ]
+            for col_name, col_type in product_columns_to_add:
+                try:
+                    conn.execute(text(f"ALTER TABLE products ADD COLUMN {col_name} {col_type}"))
+                    conn.commit()
+                except Exception:
                     pass
 
         # بذر الرتب والمستخدم الافتراضي عند أول تشغيل للسيرفر
@@ -119,17 +166,17 @@ def init_db():
         from app.core.security import get_password_hash
 
         with SessionLocal() as db:
-            existing_roles = {r.name: r for r in db.query(Role).all()}
-            for role_name in ["Admin", "Manager", "Employee"]:
-                if role_name not in existing_roles:
+            existing_roles = {r.name.lower(): r for r in db.query(Role).all()}
+            for role_name in ["Admin", "Manager", "Employee", "Delivery"]:
+                if role_name.lower() not in existing_roles:
                     new_role = Role(name=role_name)
                     db.add(new_role)
                     db.flush()
-                    existing_roles[role_name] = new_role
+                    existing_roles[role_name.lower()] = new_role
             
             # إذا كان جدول المستخدمين فارغاً تماماً (أول رفع للسيرفر)، إنشاء حساب مدير افتراضي
-            if db.query(User).count() == 0 and "Admin" in existing_roles:
-                admin_role = existing_roles["Admin"]
+            if db.query(User).count() == 0 and "admin" in existing_roles:
+                admin_role = existing_roles["admin"]
                 default_admin = User(
                     name="المدير العام",
                     phone="0912345678",
@@ -138,6 +185,28 @@ def init_db():
                     is_active=True
                 )
                 db.add(default_admin)
+
+            # بذر ملف المتجر الإلكتروني الافتراضي لبيلاجو (سجل واحد آمن)
+            from app.models.storefront import StoreProfile, StorefrontConfig
+            if db.query(StoreProfile).first() is None:
+                db.add(StoreProfile(
+                    id=1,
+                    store_name="بيلاجو",
+                    store_slug="bellagio",
+                    store_tagline="أرقى الأزياء والمنتجات",
+                    store_category="ملابس وأزياء",
+                    primary_color="#800000",
+                    is_storefront_enabled=True,
+                ))
+            if db.query(StorefrontConfig).first() is None:
+                db.add(StorefrontConfig(
+                    store_id=1,
+                    store_category="ملابس وأزياء",
+                    primary_color="#800000",
+                    font_family="Tajawal",
+                    delivery_fee=10,
+                    show_filters=True,
+                ))
 
             db.commit()
 

@@ -63,6 +63,8 @@ export const orderApi = {
                     limit: params.limit || 50,
                     status: params.status || undefined,
                     search: params.search || undefined,
+                    employee_id: params.employee_id || undefined,
+                    date_filter: params.date_filter || undefined,
                 },
             });
             // الـ Backend يرجع order_id بدلاً من id، لذا نُعيد تعيينها
@@ -76,6 +78,25 @@ export const orderApi = {
         } catch (error) {
             console.error('Error fetching orders:', error.response?.data || error.message);
             throw error.response?.data?.detail || 'حدث خطأ أثناء جلب الطلبات.';
+        }
+    },
+
+    /**
+     * جلب عدادات الإحصائيات والفلاتر الكاملة من السيرفر (لا تتصفر عند تبديل فلتر الحالة أو البحث)
+     * يتوافق مع: GET /orders/summary-counts
+     */
+    getOrderSummaryCounts: async (params = {}) => {
+        try {
+            const response = await api.get('/orders/summary-counts', {
+                params: {
+                    employee_id: params.employee_id || undefined,
+                    date_filter: params.date_filter || undefined,
+                },
+            });
+            return response.data || null;
+        } catch (error) {
+            console.error('Error fetching order summary counts:', error.response?.data || error.message);
+            return null;
         }
     },
 
@@ -182,15 +203,32 @@ export const orderApi = {
                     // المنتجات — تسوية حقول items من الباك اند
                     items: (d.items || []).map((item, idx) => ({
                         id:             item.id ?? idx,
+                        product_id:     item.product_id ?? null,
                         product_name:   item.product_name,
                         quantity:       item.quantity,
                         picked_quantity: item.picked_quantity ?? 0,
+                        delivered_quantity: item.delivered_quantity ?? 0,
+                        returned_quantity: item.returned_quantity ?? 0,
+                        remaining_returnable: item.remaining_returnable ?? item.quantity,
+                        item_direction: item.item_direction || 'outbound',
+                        allow_inspection: Boolean(item.allow_inspection),
+                        allow_try_on: Boolean(item.allow_try_on),
                         price_at_order: item.price,
                         image_url:      item.image,
                         color_name:     item.color_name,
                         size:           item.size,
                         variant_id:     item.variant_id,
                     })),
+                    // حقول التوصيل والاستبدال
+                    delivery_employee_id: d.delivery_employee_id || null,
+                    delivery_employee_name: d.delivery_employee_name || null,
+                    delivery_status: d.delivery_status || null,
+                    delivery_note: d.delivery_note || null,
+                    order_kind: d.order_kind || 'normal',
+                    parent_order_id: d.parent_order_id || null,
+                    delivery_fee: d.delivery_fee ?? 0,
+                    original_total_price: d.original_total_price ?? d.summary?.total_price,
+                    child_orders: d.child_orders || [],
                 };
             }
 
@@ -273,23 +311,125 @@ export const orderApi = {
     },
 
     /**
-     * إسناد بيانات التوصيل لطلب (اسم الناقل + نوع التوصيل)
+     * إسناد بيانات التوصيل لطلب (اسم الناقل + نوع التوصيل + اختياري: معرف موظف التوصيل)
      * يتوافق مع: POST /orders/{order_id}/assign-delivery
-     * @param {number} orderId
-     * @param {string} deliveryName - اسم المندوب أو شركة الشحن
-     * @param {string} deliveryType - نوع التوصيل
      */
-    assignDelivery: async (orderId, deliveryName, deliveryType) => {
+    assignDelivery: async (orderId, deliveryName, deliveryType = 'توصيل خاص', deliveryEmployeeId = null) => {
         try {
-            const response = await api.post(`/orders/${orderId}/assign-delivery`, {
+            const payload = {
                 delivery_name: deliveryName,
                 delivery_type: deliveryType,
-            });
+            };
+            if (deliveryEmployeeId) {
+                payload.delivery_employee_id = Number(deliveryEmployeeId);
+            }
+            const response = await api.post(`/orders/${orderId}/assign-delivery`, payload);
             const d = response.data;
             return { ...d, status: mapStatusToArabic(d.status) };
         } catch (error) {
             console.error('Error assigning delivery:', error.response?.data || error.message);
             throw error.response?.data?.detail || 'حدث خطأ أثناء إسناد بيانات التوصيل.';
+        }
+    },
+
+    // ==================== دوال نظام موظف التوصيل ==================== //
+
+    getDeliveryDrivers: async () => {
+        try {
+            const response = await api.get('/orders/delivery/drivers');
+            return Array.isArray(response.data) ? response.data : [];
+        } catch (error) {
+            console.error('Error fetching delivery drivers:', error.response?.data || error.message);
+            return [];
+        }
+    },
+
+    getMyDeliveryOrders: async ({ delivery_filter = 'all', search = '', driver_id = null } = {}) => {
+        try {
+            const response = await api.get('/orders/delivery/my-orders', {
+                params: {
+                    delivery_filter: delivery_filter && delivery_filter !== 'all' ? delivery_filter : undefined,
+                    search: search?.trim() || undefined,
+                    driver_id: driver_id || undefined,
+                },
+            });
+            return response.data || { counts: {}, orders: [] };
+        } catch (error) {
+            console.error('Error fetching driver orders:', error.response?.data || error.message);
+            throw error.response?.data?.detail || 'حدث خطأ أثناء جلب طلبات التوصيل.';
+        }
+    },
+
+    confirmDeliveryPickup: async (orderId, note = null) => {
+        try {
+            const response = await api.post(`/orders/delivery/${orderId}/pickup`, { note });
+            return response.data;
+        } catch (error) {
+            console.error('Error confirming pickup:', error.response?.data || error.message);
+            throw error.response?.data?.detail || 'تعذّر تأكيد استلام الطلبية.';
+        }
+    },
+
+    holdDeliveryOrder: async (orderId, note) => {
+        try {
+            const response = await api.post(`/orders/delivery/${orderId}/hold`, { note });
+            return response.data;
+        } catch (error) {
+            console.error('Error holding order:', error.response?.data || error.message);
+            throw error.response?.data?.detail || 'تعذّر وضع الطلبية تحت الانتظار.';
+        }
+    },
+
+    completeDeliveryOrder: async (orderId, payload) => {
+        try {
+            const response = await api.post(`/orders/delivery/${orderId}/complete`, payload);
+            return response.data;
+        } catch (error) {
+            console.error('Error completing delivery order:', error.response?.data || error.message);
+            throw error.response?.data?.detail || 'تعذّر تحديث حالة التوصيل.';
+        }
+    },
+
+    // ==================== الاستبدال والاسترجاع عبر موظف المبيعات ==================== //
+
+    createSalesReturnExchange: async (parentOrderId, payload) => {
+        try {
+            const response = await api.post(`/orders/${parentOrderId}/return-exchange`, payload);
+            return response.data;
+        } catch (error) {
+            console.error('Error creating return/exchange:', error.response?.data || error.message);
+            throw error.response?.data?.detail || 'تعذّر إنشاء طلب الاستبدال أو الاسترجاع.';
+        }
+    },
+
+    // ==================== عهدة النقد (Cash Custody) ==================== //
+
+    getCashCustody: async ({ driver_id = null, status_filter = 'unsettled' } = {}) => {
+        try {
+            const response = await api.get('/orders/cash-custody', {
+                params: {
+                    driver_id: driver_id || undefined,
+                    status_filter,
+                },
+            });
+            return response.data || { summary: {}, drivers: [] };
+        } catch (error) {
+            console.error('Error fetching cash custody:', error.response?.data || error.message);
+            throw error.response?.data?.detail || 'تعذّر جلب بيانات عهدة النقد.';
+        }
+    },
+
+    settleCashCustody: async ({ driver_id, payment_ids = null, note = null }) => {
+        try {
+            const response = await api.post('/orders/cash-custody/settle', {
+                driver_id,
+                payment_ids,
+                note,
+            });
+            return response.data;
+        } catch (error) {
+            console.error('Error settling cash custody:', error.response?.data || error.message);
+            throw error.response?.data?.detail || 'تعذّر تسوية عهدة النقد.';
         }
     },
 

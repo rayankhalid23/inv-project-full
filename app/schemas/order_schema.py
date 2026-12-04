@@ -46,8 +46,57 @@ class OrderUpdate(BaseModel):
     darb_payment_by: Optional[str] = None
 
 class DeliveryAssignRequest(BaseModel):
-    delivery_name: str
-    delivery_type: str
+    delivery_name: Optional[str] = None
+    delivery_type: Optional[str] = "توصيل خاص"
+    delivery_employee_id: Optional[int] = None
+
+
+class DeliveryPickupRequest(BaseModel):
+    note: Optional[str] = None
+
+
+class DeliveryHoldRequest(BaseModel):
+    note: str
+
+
+class DeliveryItemOutcomeInput(BaseModel):
+    order_item_id: Optional[int] = None
+    variant_id: Optional[int] = None
+    delivered_quantity: int = 0
+    returned_quantity: int = 0
+
+
+class DeliveryCompleteRequest(BaseModel):
+    outcome: str  # "delivered" | "partial_delivery" | "cancelled"
+    note: Optional[str] = None
+    items: Optional[List[DeliveryItemOutcomeInput]] = None
+
+
+class SalesReturnItemInput(BaseModel):
+    order_item_id: int
+    quantity: int
+
+
+class SalesExchangeItemInput(BaseModel):
+    variant_id: int
+    quantity: int
+    allow_inspection: bool = False
+    allow_try_on: bool = False
+
+
+class SalesReturnExchangeCreate(BaseModel):
+    request_mode: str  # "return" | "exchange" | "mixed"
+    return_items: List[SalesReturnItemInput] = []
+    exchange_items: List[SalesExchangeItemInput] = []
+    delivery_fee: Decimal = Decimal("0.00")
+    assign_driver_id: Optional[int] = None
+    notes: Optional[str] = None
+
+
+class CashCustodySettleRequest(BaseModel):
+    driver_id: int
+    payment_ids: Optional[List[int]] = None
+    note: Optional[str] = None
 
 class DarbShipmentCreateRequest(BaseModel):
     service: Optional[str] = None

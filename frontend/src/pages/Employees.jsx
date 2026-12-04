@@ -241,6 +241,7 @@ const Employees = () => {
             <option value="1">مسؤول</option>
             <option value="2">مدير</option>
             <option value="3">موظف</option>
+            <option value="4">موظف توصيل</option>
           </select>
 
           <button 

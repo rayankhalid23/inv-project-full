@@ -1,9 +1,13 @@
 import os
 import io
+import hashlib
+from functools import lru_cache
+from concurrent.futures import ThreadPoolExecutor
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
 from reportlab.lib.units import cm
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 import arabic_reshaper
@@ -12,18 +16,21 @@ from bidi.algorithm import get_display
 # --- إعداد المسارات والألوان ---
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 FONT_PATH = os.path.join(BASE_DIR, "static", "fonts", "Amiri-Regular.ttf")
+PDF_THUMB_CACHE_DIR = os.path.join(BASE_DIR, "static", "temp", "pdf_thumbs")
+os.makedirs(PDF_THUMB_CACHE_DIR, exist_ok=True)
 MAROON_COLOR = colors.HexColor("#800000") # اللون العنابي للهوية البصرية
 
 # تسجيل الخط العربي
 try:
     pdfmetrics.registerFont(TTFont('Amiri', FONT_PATH))
     ARABIC_FONT = "Amiri"
-except:
+except Exception:
     ARABIC_FONT = "Helvetica"
 
+@lru_cache(maxsize=4096)
 def format_ar(text):
     if not text: return ""
-    # إعادة تشكيل النص العربي ومعالجة اتجاه الكتابة من اليمين لليسار
+    # إعادة تشكيل النص العربي ومعالجة اتجاه الكتابة مع تخزين مؤقت LRU لمنع آلاف التكرارات
     reshaped_text = arabic_reshaper.reshape(str(text))
     return get_display(reshaped_text)
 
@@ -154,42 +161,78 @@ def build_catalog_display_list(products, size_name=None, size_names=None):
     return display_list
 
 
-def _resize_image_for_pdf(img_path, image_cache=None, max_w_px=350, max_h_px=350, quality=65):
-    """تصغير الصورة في الذاكرة قبل رسمها في PDF مع التخزين المؤقت (cache) لتسريع التوليد 10 أضعاف."""
+def _prepare_thumb_bytes(img_path, max_w_px=320, max_h_px=320, quality=65):
+    """
+    تجهيز صورة مصغرة بصيغة JPEG في الذاكرة (بدون ملفات مؤقتة) مع كاش دائم على القرص
+    مبني على المسار ووقت التعديل (mtime) — يجعل التصدير المتكرر فورياً تقريباً.
+    """
     if not img_path or not os.path.exists(img_path):
         return None
-    if image_cache is not None and img_path in image_cache:
-        return image_cache[img_path]
-
     try:
+        st = os.stat(img_path)
+        cache_key = hashlib.md5(f"{img_path}|{st.st_mtime_ns}|{st.st_size}|{max_w_px}x{max_h_px}q{quality}".encode("utf-8")).hexdigest()
+        cache_file = os.path.join(PDF_THUMB_CACHE_DIR, f"{cache_key}.jpg")
+        if os.path.exists(cache_file):
+            with open(cache_file, "rb") as f:
+                return f.read()
+
         from PIL import Image as PILImage
-        import tempfile
         with PILImage.open(img_path) as img:
-            # BILINEAR أسرع بكثير لتوليد PDF فوري
-            resample_filter = getattr(PILImage, 'Resampling', PILImage).BILINEAR
+            if img.format == "JPEG":
+                try:
+                    img.draft("RGB", (max_w_px, max_h_px))
+                except Exception:
+                    pass
+            resample_filter = getattr(PILImage, "Resampling", PILImage).BILINEAR
             img.thumbnail((max_w_px, max_h_px), resample_filter)
-            if img.mode in ('RGBA', 'P'):
-                img = img.convert('RGB')
-            tmp = tempfile.NamedTemporaryFile(suffix='.jpg', delete=False)
-            img.save(tmp.name, 'JPEG', quality=quality, optimize=False)
-            tmp.close()
-            if image_cache is not None:
-                image_cache[img_path] = tmp.name
-            return tmp.name
+            if img.mode in ("RGBA", "LA", "P"):
+                bg = PILImage.new("RGB", img.size, (255, 255, 255))
+                im_rgba = img.convert("RGBA")
+                bg.paste(im_rgba, mask=im_rgba.split()[-1])
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=quality, optimize=False)
+            data = buf.getvalue()
+            try:
+                with open(cache_file, "wb") as f:
+                    f.write(data)
+            except Exception:
+                pass
+            return data
     except Exception:
-        return None  # نتراجع للمسار الأصلي إذا فشل التصغير
+        return None
+
+
+def _preload_images_parallel(items):
+    """معالجة وتصغير جميع الصور الفريدة بالتوازي على عدة خيوط قبل بدء الرسم."""
+    unique_paths = {}
+    for it in items:
+        raw = it.get("img")
+        if raw and raw not in unique_paths:
+            abs_p = get_absolute_path(raw)
+            if abs_p:
+                unique_paths[raw] = abs_p
+
+    if not unique_paths:
+        return {}
+
+    abs_list = list(set(unique_paths.values()))
+    workers = min(8, max(2, len(abs_list)))
+    bytes_by_abs = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = pool.map(_prepare_thumb_bytes, abs_list)
+        for abs_p, raw_bytes in zip(abs_list, results):
+            if raw_bytes:
+                bytes_by_abs[abs_p] = raw_bytes
+
+    return {raw: bytes_by_abs.get(abs_p) for raw, abs_p in unique_paths.items()}
+
 
 def generate_catalog_pdf(products_or_display_list, output_path, size_name=None, display_list=None, size_names=None):
-    """توليد PDF الكتالوج.
-
-    يقبل إما:
-    - `products_or_display_list`: قائمة منتجات ORM (المسار القديم)
-    - `display_list`: قائمة كروت جاهزة من build_catalog_display_list (أسرع — لا يُعيد بناءها)
-
-    `size_names`: قائمة مقاسات متعددة (بديل `size_name` المفرد) تُستخدم فقط حين
-    لا تُمرَّر `display_list` جاهزة.
-    """
-    c = canvas.Canvas(output_path, pagesize=A4)
+    """توليد PDF الكتالوج بسرعة عالية (معالجة صور متوازية + كاش دائم + ضغط PDF)."""
+    c = canvas.Canvas(output_path, pagesize=A4, pageCompression=1)
     width, height = A4
     
     # إعدادات التنسيق (كارت المنتج)
@@ -221,8 +264,8 @@ def generate_catalog_pdf(products_or_display_list, output_path, size_name=None, 
     else:
         items = build_catalog_display_list(products_or_display_list, size_name=size_name, size_names=size_names)
 
-    # قاموس كاش للصور المصغرة لتجنب تكرار معالجة نفس الصورة + قائمة لتنظيفها
-    image_cache = {}
+    # تحميل وتصغير كل الصور بالتوازي في الذاكرة (بدون ملفات مؤقتة)
+    preloaded_images = _preload_images_parallel(items)
 
     for i, item in enumerate(items):
         if y_position < card_height + margin:
@@ -238,16 +281,14 @@ def generate_catalog_pdf(products_or_display_list, output_path, size_name=None, 
         c.setFillColor(colors.white)
         c.roundRect(current_x, y_position - card_height, card_width, card_height, 12, stroke=1, fill=1)
 
-        # --- رسم الصورة (مُصغَّرة في الذاكرة مع cache لتسريع PDF) ---
+        # --- رسم الصورة من الذاكرة مباشرة ---
         img_area_height = 6 * cm
-        abs_img_path = get_absolute_path(item['img'])
+        img_bytes = preloaded_images.get(item.get('img'))
         
-        if abs_img_path:
+        if img_bytes:
             try:
-                # نصغّر الصورة أولاً مع cache لتسريع رسمها في PDF بشكل فوري
-                resized_path = _resize_image_for_pdf(abs_img_path, image_cache=image_cache)
-                draw_path = resized_path if resized_path else abs_img_path
-                c.drawImage(draw_path, current_x + 0.2*cm, y_position - img_area_height - 0.2*cm, 
+                img_reader = ImageReader(io.BytesIO(img_bytes))
+                c.drawImage(img_reader, current_x + 0.2*cm, y_position - img_area_height - 0.2*cm,
                             width=card_width-0.4*cm, height=img_area_height, preserveAspectRatio=True)
             except Exception:
                 c.setFillColor(colors.grey)
@@ -290,12 +331,4 @@ def generate_catalog_pdf(products_or_display_list, output_path, size_name=None, 
         if col == 1:
             y_position -= (card_height + gap)
 
-    c.save()
-
-    # تنظيف الملفات المؤقتة بعد الحفظ
-    import os as _os
-    for tmp_path in image_cache.values():
-        try:
-            _os.unlink(tmp_path)
-        except Exception:
-            pass
+    c.save()

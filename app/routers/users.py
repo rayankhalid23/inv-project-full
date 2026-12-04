@@ -25,11 +25,11 @@ def add_new_user(
     db: Session = Depends(get_db), 
     current_user: User = Depends(RoleChecker([1, 2]))
 ):
-    # 1. التحقق من الصلاحيات
-    if current_user.role_id == 2 and user.role_id != 3:
+    # 1. التحقق من الصلاحيات (المدير يضيف الموظفين 3 وموظفي التوصيل 4 فقط)
+    if current_user.role_id == 2 and user.role_id not in (3, 4):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, 
-            detail="صلاحياتك كمدير تسمح لك بإضافة موظفين (الرتبة 3) فقط."
+            detail="صلاحياتك كمدير تسمح لك بإضافة الموظفين وموظفي التوصيل فقط."
         )
 
     # 2. إنشاء المستخدم (مرة واحدة فقط)
@@ -86,9 +86,9 @@ def delete_user(
     if current_user.id == user_id:
         raise HTTPException(status_code=403, detail="إجراء محظور: لا يمكنك حذف حسابك الشخصي.")
 
-    # ب. قيود المدير (Role 2): يحذف الموظفين (Role 3) فقط
-    if current_user.role_id == 2 and target_user.role_id != 3:
-        raise HTTPException(status_code=403, detail="صلاحياتك كمدير تسمح لك بحذف الموظفين فقط.")
+    # ب. قيود المدير (Role 2): يحذف الموظفين (Role 3) وموظفي التوصيل (Role 4) فقط
+    if current_user.role_id == 2 and target_user.role_id not in (3, 4):
+        raise HTTPException(status_code=403, detail="صلاحياتك كمدير تسمح لك بحذف الموظفين وموظفي التوصيل فقط.")
 
     # ج. حماية إضافية للمسؤول الرئيسي من الحذف
     if target_user.role_id == 1:

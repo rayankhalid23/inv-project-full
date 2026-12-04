@@ -147,3 +147,92 @@ def read_catalogs_summary(
 ):
     
     return crud_catalog.get_catalogs_summary(db)
+
+
+@router.patch("/{catalog_id}/toggle-store-visibility", summary="إظهار أو إخفاء الكتالوج في المتجر الإلكتروني")
+def toggle_catalog_store_visibility(
+    catalog_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2])),
+):
+    catalog = db.query(Catalog).filter(Catalog.id == catalog_id, Catalog.deleted_at.is_(None)).first()
+    if not catalog:
+        raise HTTPException(status_code=404, detail="الكتالوج غير موجود")
+    catalog.show_in_store = not bool(catalog.show_in_store)
+    db.commit()
+    db.refresh(catalog)
+    return {
+        "id": catalog.id,
+        "name": catalog.name,
+        "show_in_store": bool(catalog.show_in_store),
+        "message": "تم إظهار الكتالوج في المتجر الإلكتروني" if catalog.show_in_store else "تم إخفاء الكتالوج من المتجر الإلكتروني",
+    }
+
+
+@router.get("/{catalog_id}/products-store-status", summary="قائمة منتجات الكتالوج وحالة ظهورها في المتجر")
+def get_catalog_products_store_status(
+    catalog_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2, 3])),
+):
+    from app.core.media import normalize_media_path
+
+    catalog = db.query(Catalog).filter(Catalog.id == catalog_id, Catalog.deleted_at.is_(None)).first()
+    if not catalog:
+        raise HTTPException(status_code=404, detail="الكتالوج غير موجود")
+    products = (
+        db.query(Product)
+        .filter(Product.catalog_id == catalog_id, Product.deleted_at.is_(None))
+        .order_by(Product.id.desc())
+        .all()
+    )
+    return [
+        {
+            "id": p.id,
+            "name": p.name,
+            "code": p.code,
+            "main_image": normalize_media_path(p.main_image),
+            "selling_price": float(p.selling_price or 0),
+            "total_available": int(p.total_available or 0),
+            "show_in_store": bool(getattr(p, "show_in_store", True)),
+        }
+        for p in products
+    ]
+
+
+@router.patch("/{catalog_id}/products-store-visibility", summary="تحديث ظهور منتجات الكتالوج في المتجر دفعة واحدة")
+def update_catalog_products_store_visibility(
+    catalog_id: int,
+    payload: dict = Body(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(RoleChecker([1, 2])),
+):
+    catalog = db.query(Catalog).filter(Catalog.id == catalog_id, Catalog.deleted_at.is_(None)).first()
+    if not catalog:
+        raise HTTPException(status_code=404, detail="الكتالوج غير موجود")
+
+    items = payload.get("items") or payload.get("products") or []
+    visible_ids = payload.get("visible_product_ids")
+
+    products = (
+        db.query(Product)
+        .filter(Product.catalog_id == catalog_id, Product.deleted_at.is_(None))
+        .all()
+    )
+    prod_map = {p.id: p for p in products}
+    updated = 0
+
+    if isinstance(visible_ids, list):
+        vis_set = {int(x) for x in visible_ids if str(x).isdigit()}
+        for pid, p in prod_map.items():
+            p.show_in_store = pid in vis_set
+            updated += 1
+    elif isinstance(items, list):
+        for entry in items:
+            pid = entry.get("id") or entry.get("product_id")
+            if pid in prod_map:
+                prod_map[pid].show_in_store = bool(entry.get("show_in_store", True))
+                updated += 1
+
+    db.commit()
+    return {"catalog_id": catalog_id, "updated_count": updated, "message": "تم حفظ حالة ظهور المنتجات في المتجر بنجاح"}

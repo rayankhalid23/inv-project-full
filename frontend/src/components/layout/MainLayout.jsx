@@ -3,21 +3,26 @@ import { Link, useLocation, useNavigate, Outlet } from "react-router-dom";
 import { 
   LayoutDashboard, Package, Users, ShoppingBag, 
   BarChart2, Settings, LogOut, Menu, X, Plus, History,
-  ScanLine, Download
+  ScanLine, Download, Truck, Store, Copy, Check
 } from "lucide-react";
+import toast from "react-hot-toast";
 import { cn } from "../../lib/utils";
 import { useAuth } from "../../context/AuthContext"; 
 import { useOffline } from "../../context/OfflineContext";
 import QuickScanPage from "../../pages/QuickScanButton";
 import OfflineBanner from "../pwa/OfflineBanner";
 import PWAInstallModal from "../pwa/PWAInstallModal";
+import NotificationBell from "../notifications/NotificationBell";
+import MatjariOrderNotificationListener from "../notifications/MatjariOrderNotificationListener";
 
 
 const sidebarItems = [
-  { icon: LayoutDashboard, label: "الرئيسية", path: "/" },
-  { icon: Package, label: "المنتجات", path: "/products" },
-  { icon: History, label: "حركات المخزون", path: "/stock-movements" },
-  { icon: ShoppingBag, label: "المبيعات", path: "/sales" },
+  { icon: LayoutDashboard, label: "الرئيسية", path: "/", roles: [1, 2, 3] },
+  { icon: Store, label: "المتجر الإلكتروني", path: "/online-store", roles: [1, 2], hasCopyStoreLink: true },
+  { icon: Package, label: "المنتجات", path: "/products", roles: [1, 2, 3] },
+  { icon: History, label: "حركات المخزون", path: "/stock-movements", roles: [1, 2, 3] },
+  { icon: ShoppingBag, label: "المبيعات", path: "/sales", roles: [1, 2, 3] },
+  { icon: Truck, label: "طلبات التوصيل", path: "/delivery", roles: [4] },
   { icon: Users, label: "الموظفين", path: "/employees", roles: [1, 2] }, 
   { icon: BarChart2, label: "التقارير", path: "/reports", roles: [1] },
   { icon: Settings, label: "الإعدادات", path: "/settings" },
@@ -34,9 +39,26 @@ const MainLayout = ({ children }) => {
     const displayName = user?.name || "جارِ التحميل...";
     const displayRole = user?.role || "موظف";
     const roleId = user?.role_id; 
+    const isDeliveryDriver = Number(roleId) === 4;
     
     const firstLetter = displayName.charAt(0).toUpperCase();
     const [isScanSheetOpen, setIsScanSheetOpen] = useState(false);
+    const [copiedStoreLink, setCopiedStoreLink] = useState(false);
+
+    const storefrontUrl = `${typeof window !== "undefined" && window.location?.origin ? window.location.origin : ""}/shop/bellagio`;
+
+    const handleCopyStoreLink = async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        await navigator.clipboard.writeText(storefrontUrl);
+        setCopiedStoreLink(true);
+        toast.success("تم نسخ رابط المتجر الإلكتروني");
+        setTimeout(() => setCopiedStoreLink(false), 2000);
+      } catch {
+        toast.error("تعذر نسخ رابط المتجر");
+      }
+    };
 
     const filteredSidebarItems = sidebarItems.filter(item => {
       if (!item.roles) return true;
@@ -44,20 +66,35 @@ const MainLayout = ({ children }) => {
     });
 
   const NavItem = ({ item, isMobile = false }) => {
-    const isActive = location.pathname === item.path;
+    const isActive = location.pathname === item.path || (item.path === "/online-store" && location.pathname.startsWith("/online-store"));
     return (
       <Link
         to={item.path}
         onClick={() => isMobile && setMobileMenuOpen(false)}
         className={cn(
-          "flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-bold transition-all duration-200",
+          "flex items-center justify-between gap-2 px-4 py-3 rounded-2xl text-sm font-bold transition-all duration-200",
           isActive 
             ? "bg-[#800000] text-white shadow-md shadow-maroon/20" 
             : "text-slate-500 hover:bg-slate-50 hover:text-slate-900"
         )}
       >
-        <item.icon className={cn("w-5 h-5", isActive ? "text-white" : "text-slate-400")} />
-        <span>{item.label}</span>
+        <div className="flex items-center gap-3 min-w-0">
+          <item.icon className={cn("w-5 h-5 shrink-0", isActive ? "text-white" : "text-slate-400")} />
+          <span className="truncate">{item.label}</span>
+        </div>
+        {item.hasCopyStoreLink && (
+          <button
+            type="button"
+            onClick={handleCopyStoreLink}
+            title="نسخ رابط المتجر الإلكتروني"
+            className={cn(
+              "p-1.5 rounded-lg transition-colors shrink-0",
+              isActive ? "hover:bg-white/20 text-white" : "hover:bg-slate-200 text-slate-400 hover:text-[#800000]"
+            )}
+          >
+            {copiedStoreLink ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+          </button>
+        )}
       </Link>
     );
   };
@@ -87,6 +124,8 @@ const MainLayout = ({ children }) => {
         </div>
 
         <div className="flex items-center gap-2">
+          <MatjariOrderNotificationListener />
+          {!isDeliveryDriver && <NotificationBell />}
 
           <button 
             onClick={() => navigate('/settings')} 
@@ -150,14 +189,16 @@ const MainLayout = ({ children }) => {
               </button>
             )}
 
-            {/* زر المسح السريع */}
-            <button
-              onClick={() => setIsScanSheetOpen(true)}
-              className="w-full flex items-center gap-3 px-4 py-3.5 rounded-2xl text-sm font-bold text-white bg-[#800000] hover:bg-[#660000] transition-all shadow-md shadow-[#800000]/20 active:scale-95"
-            >
-              <ScanLine className="w-5 h-5" />
-              <span>مسح سريع (تالف / راجع / بيع)</span>
-            </button>
+            {/* زر المسح السريع (يُخفى لموظف التوصيل) */}
+            {!isDeliveryDriver && (
+              <button
+                onClick={() => setIsScanSheetOpen(true)}
+                className="w-full flex items-center gap-3 px-4 py-3.5 rounded-2xl text-sm font-bold text-white bg-[#800000] hover:bg-[#660000] transition-all shadow-md shadow-[#800000]/20 active:scale-95"
+              >
+                <ScanLine className="w-5 h-5" />
+                <span>مسح سريع (تالف / راجع / بيع)</span>
+              </button>
+            )}
 
             {/* زر تسجيل الخروج */}
             <button
@@ -183,47 +224,60 @@ const MainLayout = ({ children }) => {
       </div>
 
       {/* 4 — شريط الموبايل السفلي */}
-      <nav className="app-bottom-nav lg:hidden fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur-xl border-t border-slate-100 z-30 flex items-center justify-around px-2 shadow-[0_-5px_20px_rgba(0,0,0,0.03)]">
-        <div className="flex w-1/3 justify-around items-center">
-          <Link to="/" className={cn("flex flex-col items-center gap-1", location.pathname === "/" ? "text-[#800000]" : "text-slate-400")}>
-            <LayoutDashboard className="w-5.5 h-5.5" />
-            <span className="text-[9px] font-black">الرئيسية</span>
+      {isDeliveryDriver ? (
+        <nav className="app-bottom-nav lg:hidden fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur-xl border-t border-slate-100 z-30 flex items-center justify-around px-4 py-2 shadow-[0_-5px_20px_rgba(0,0,0,0.03)]">
+          <Link to="/delivery" className={cn("flex flex-col items-center gap-1 px-6 py-1", location.pathname === "/delivery" ? "text-[#800000]" : "text-slate-400")}>
+            <Truck className="w-5.5 h-5.5" />
+            <span className="text-[10px] font-black">طلبات التوصيل</span>
           </Link>
-          <Link to="/products" className={cn("flex flex-col items-center gap-1", location.pathname === "/products" ? "text-[#800000]" : "text-slate-400")}>
-            <Package className="w-5.5 h-5.5" />
-            <span className="text-[9px] font-black">المخزون</span>
+          <Link to="/settings" className={cn("flex flex-col items-center gap-1 px-6 py-1", location.pathname === "/settings" ? "text-[#800000]" : "text-slate-400")}>
+            <Settings className="w-5.5 h-5.5" />
+            <span className="text-[10px] font-black">الإعدادات</span>
           </Link>
-        </div>
-
-        {/* زر المسح السريع المركزي — موجود أصلاً */}
-        <div className="flex items-center justify-center w-1/5">
-          <button type="button" onClick={() => setIsScanSheetOpen(true)} className="relative group">
-            <div className="absolute inset-0 bg-[#800000]/15 rounded-full blur-lg group-hover:bg-[#800000]/25 transition-all duration-500"></div>
-            <div className="relative bg-[#800000] text-white w-12 h-12 rounded-full shadow-md flex items-center justify-center transition-all duration-300 active:scale-90 hover:-translate-y-1">
-              <Plus className="w-6 h-6 stroke-[3px]" />
-            </div>
-          </button>
-        </div>
-
-        <div className="flex w-1/3 justify-around items-center">
-          <Link to="/sales" className={cn("flex flex-col items-center gap-1", location.pathname === "/sales" ? "text-[#800000]" : "text-slate-400")}>
-            <ShoppingBag className="w-5.5 h-5.5" />
-            <span className="text-[9px] font-black">المبيعات</span>
-          </Link>
-          
-          {(roleId === 1 || roleId === 2) ? (
-            <Link to="/employees" className={cn("flex flex-col items-center gap-1", location.pathname === "/employees" ? "text-[#800000]" : "text-slate-400")}>
-              <Users className="w-5.5 h-5.5" />
-              <span className="text-[9px] font-black">الموظفين</span>
+        </nav>
+      ) : (
+        <nav className="app-bottom-nav lg:hidden fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur-xl border-t border-slate-100 z-30 flex items-center justify-around px-2 shadow-[0_-5px_20px_rgba(0,0,0,0.03)]">
+          <div className="flex w-1/3 justify-around items-center">
+            <Link to="/" className={cn("flex flex-col items-center gap-1", location.pathname === "/" ? "text-[#800000]" : "text-slate-400")}>
+              <LayoutDashboard className="w-5.5 h-5.5" />
+              <span className="text-[9px] font-black">الرئيسية</span>
             </Link>
-          ) : (
-            <Link to="/settings" className={cn("flex flex-col items-center gap-1", location.pathname === "/settings" ? "text-[#800000]" : "text-slate-400")}>
-              <Settings className="w-5.5 h-5.5" />
-              <span className="text-[9px] font-black">الإعدادات</span>
+            <Link to="/products" className={cn("flex flex-col items-center gap-1", location.pathname === "/products" ? "text-[#800000]" : "text-slate-400")}>
+              <Package className="w-5.5 h-5.5" />
+              <span className="text-[9px] font-black">المخزون</span>
             </Link>
-          )}
-        </div>
-      </nav>
+          </div>
+
+          {/* زر المسح السريع المركزي — موجود أصلاً */}
+          <div className="flex items-center justify-center w-1/5">
+            <button type="button" onClick={() => setIsScanSheetOpen(true)} className="relative group">
+              <div className="absolute inset-0 bg-[#800000]/15 rounded-full blur-lg group-hover:bg-[#800000]/25 transition-all duration-500"></div>
+              <div className="relative bg-[#800000] text-white w-12 h-12 rounded-full shadow-md flex items-center justify-center transition-all duration-300 active:scale-90 hover:-translate-y-1">
+                <Plus className="w-6 h-6 stroke-[3px]" />
+              </div>
+            </button>
+          </div>
+
+          <div className="flex w-1/3 justify-around items-center">
+            <Link to="/sales" className={cn("flex flex-col items-center gap-1", location.pathname === "/sales" ? "text-[#800000]" : "text-slate-400")}>
+              <ShoppingBag className="w-5.5 h-5.5" />
+              <span className="text-[9px] font-black">المبيعات</span>
+            </Link>
+            
+            {(roleId === 1 || roleId === 2) ? (
+              <Link to="/employees" className={cn("flex flex-col items-center gap-1", location.pathname === "/employees" ? "text-[#800000]" : "text-slate-400")}>
+                <Users className="w-5.5 h-5.5" />
+                <span className="text-[9px] font-black">الموظفين</span>
+              </Link>
+            ) : (
+              <Link to="/settings" className={cn("flex flex-col items-center gap-1", location.pathname === "/settings" ? "text-[#800000]" : "text-slate-400")}>
+                <Settings className="w-5.5 h-5.5" />
+                <span className="text-[9px] font-black">الإعدادات</span>
+              </Link>
+            )}
+          </div>
+        </nav>
+      )}
       
       {/* موبايل سايدبار */}
       {mobileMenuOpen && (
@@ -263,13 +317,15 @@ const MainLayout = ({ children }) => {
                 </button>
               )}
 
-              <button
-                onClick={() => { setMobileMenuOpen(false); setIsScanSheetOpen(true); }}
-                className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-bold text-white bg-[#800000] hover:bg-[#660000] transition-all active:scale-95"
-              >
-                <ScanLine className="w-5 h-5" />
-                <span>مسح سريع (تالف / راجع / بيع)</span>
-              </button>
+              {!isDeliveryDriver && (
+                <button
+                  onClick={() => { setMobileMenuOpen(false); setIsScanSheetOpen(true); }}
+                  className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-bold text-white bg-[#800000] hover:bg-[#660000] transition-all active:scale-95"
+                >
+                  <ScanLine className="w-5 h-5" />
+                  <span>مسح سريع (تالف / راجع / بيع)</span>
+                </button>
+              )}
 
               <button onClick={logout} className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-bold text-red-500 hover:bg-red-50 transition-colors">
                 <LogOut className="w-5 h-5" />
