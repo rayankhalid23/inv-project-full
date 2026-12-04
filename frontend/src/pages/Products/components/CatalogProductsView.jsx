@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { ArrowRight, Plus, Search, FileDown, Loader2, AlertCircle } from 'lucide-react';
+import { ArrowRight, Plus, Search, FileDown, Loader2, AlertCircle, Store } from 'lucide-react';
 import ProductCard from './ProductCard';
+import CatalogStoreProductsModal from './CatalogStoreProductsModal';
 import { catalogApi } from "../../../api/catalogApi";
 
 const PAGE_SIZE = 20;
@@ -11,6 +12,7 @@ const CatalogProductsView = ({ catalog, canManage, onBack, onEditProduct, onAddP
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
+  const [isStoreModalOpen, setIsStoreModalOpen] = useState(false);
 
   const observerRef = useRef();
   // نحتفظ بأحدث قيم الحالة في refs بدل الاعتماد عليها كـ dependencies مباشرة:
@@ -75,25 +77,64 @@ const CatalogProductsView = ({ catalog, canManage, onBack, onEditProduct, onAddP
   return (
     <div className="animate-in slide-in-from-left duration-300">
       {/* Header */}
-      <div className="mb-8 flex flex-col gap-4">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-4">
-            <button onClick={onBack} className="p-2.5 bg-white border rounded-xl text-slate-600 hover:bg-slate-50 shadow-sm transition-all">
-              <ArrowRight className="w-5 h-5" />
+      <div className="mb-6 sm:mb-8 flex flex-col gap-3 sm:gap-4">
+        <div
+          data-testid="catalog-products-header"
+          className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 sm:gap-4 min-w-0 flex-1">
+            <button
+              type="button"
+              onClick={onBack}
+              className="p-2 sm:p-2.5 bg-white border border-slate-200/80 rounded-xl text-slate-600 hover:bg-slate-50 shadow-sm transition-all shrink-0 cursor-pointer"
+              aria-label="العودة للكتالوجات"
+            >
+              <ArrowRight className="w-4 h-4 sm:w-5 sm:h-5" />
             </button>
-            <div className="text-right">
-              <h1 className="text-xl font-black text-slate-900">{catalog?.name || ' الكتالوج'}</h1>
-              <p className="text-slate-400 text-[10px] font-bold">إدارة المنتجات في هذا القسم</p>
+            <div className="text-right min-w-0 flex-1">
+              <h1
+                data-testid="catalog-header-title"
+                className="text-base sm:text-xl font-black text-slate-900 truncate leading-snug"
+              >
+                {catalog?.name || 'الكتالوج'}
+              </h1>
+              <p className="text-slate-400 text-[10px] sm:text-xs font-bold truncate">
+                إدارة المنتجات في هذا القسم
+              </p>
             </div>
           </div>
-          {/* زر إضافة منتج — مخصص للمسؤول والمدير فقط */}
-          {canManage && onAddProduct && (
-            <button
-              onClick={onAddProduct}
-              className="flex items-center gap-2 px-4 py-2.5 bg-[#800000] text-white rounded-xl font-bold text-xs shadow-md hover:bg-[#600000] transition-all active:scale-95"
+
+          {/* أزرار الإجراءات — متساوية ومرتبة على الهاتف ومحاذاة جانبية على الشاشات الأكبر */}
+          {canManage && (
+            <div
+              data-testid="catalog-header-actions"
+              className="flex items-center gap-2 w-full sm:w-auto shrink-0"
             >
-              <Plus className="w-4 h-4" /> إضافة منتج
-            </button>
+              <button
+                type="button"
+                onClick={() => setIsStoreModalOpen(true)}
+                data-testid="catalog-store-visibility-btn"
+                className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 sm:gap-2 h-10 sm:h-auto px-3 sm:px-3.5 sm:py-2.5 bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200/60 rounded-xl font-bold text-xs shadow-sm transition-all active:scale-95 whitespace-nowrap cursor-pointer"
+                title="تحديد المنتجات المعروضة في المتجر الإلكتروني"
+              >
+                <Store className="w-4 h-4 text-blue-600 shrink-0" />
+                <span className="hidden sm:inline">تحديد المعروض بالمتجر</span>
+                <span className="sm:hidden">المتجر</span>
+              </button>
+
+              {/* زر إضافة منتج — مخصص للمسؤول والمدير فقط */}
+              {onAddProduct && (
+                <button
+                  type="button"
+                  data-testid="catalog-add-product-btn"
+                  onClick={onAddProduct}
+                  className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 sm:gap-2 h-10 sm:h-auto px-3 sm:px-4 sm:py-2.5 bg-[#800000] text-white rounded-xl font-bold text-xs shadow-md hover:bg-[#600000] transition-all active:scale-95 whitespace-nowrap cursor-pointer"
+                >
+                  <Plus className="w-4 h-4 shrink-0" />
+                  <span>إضافة منتج</span>
+                </button>
+              )}
+            </div>
           )}
         </div>
         {/* حقل البحث داخل الكتالوج */}
@@ -150,6 +191,15 @@ const CatalogProductsView = ({ catalog, canManage, onBack, onEditProduct, onAddP
           </>
         );
       })()}
+      {/* نافذة إدارة ظهور المنتجات بالمتجر */}
+      <CatalogStoreProductsModal
+        isOpen={isStoreModalOpen}
+        onClose={() => setIsStoreModalOpen(false)}
+        catalog={catalog}
+        onSaveSuccess={() => {
+          fetchProducts(0, true);
+        }}
+      />
     </div>
   );
 };

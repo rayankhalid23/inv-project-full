@@ -695,6 +695,12 @@ updateCatalogProductsStoreVisibility: async (catalogId, payload) => {
     return response.data;
 },
 
+// تستدعيها نافذة «تحديد المعروض بالمتجر»: updates = [{ id, show_in_store }]
+updateCatalogProductsStoreStatus: async (catalogId, updates) => {
+    const response = await api.patch(`/catalogs/${catalogId}/products-store-visibility`, { items: updates });
+    return response.data;
+},
+
 toggleProductStoreVisibility: async (productId) => {
     const response = await api.patch(`/products/${productId}/toggle-store-visibility`);
     return response.data;
