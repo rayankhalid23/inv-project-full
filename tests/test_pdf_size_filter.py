@@ -197,25 +197,48 @@ class TestPdfOutputRespectsSizeFilter(unittest.TestCase):
         self.db.close()
 
     def test_output_contains_only_the_filtered_size(self):
-        cards = build_catalog_display_list([self.product], size_name="6 سنوات")
+        cards = build_catalog_display_list([self.product], size_name="XL")
         self.assertEqual(len(cards), 1)
-        self.assertEqual(cards[0]["sizes_list"], ["6 سنوات"])
-        self.assertNotIn("XL", cards[0]["sizes_list"])
+        self.assertEqual(cards[0]["sizes_list"], ["XL"])
+        self.assertNotIn("6 سنوات", cards[0]["sizes_list"])
 
-    def test_zero_stock_size_still_renders_a_card(self):
-        """المقاس المطلوب كميته صفر — كان يُستبعد فيخرج PDF فارغ بلا تفسير."""
-        cards = build_catalog_display_list([self.product], size_name="6 سنوات")
-        self.assertEqual(len(cards), 1)
+    def test_out_of_stock_size_is_hidden(self):
+        """المقاس الذي نفدت كميته لا يظهر في الكتالوج (والراوتر يردّ 404 مفهوماً)."""
+        self.assertEqual(build_catalog_display_list([self.product], size_name="6 سنوات"), [])
+
+    def test_out_of_stock_color_is_hidden(self):
+        """لون نفدت كل مقاساته لا يظهر له كرت، بينما اللون المتوفر يظهر."""
+        empty_color = ProductColor(product_id=self.product.id, color_name="أزرق")
+        self.db.add(empty_color)
+        self.db.flush()
+        self.db.add(ProductVariant(product_color_id=empty_color.id, size_id=self.size_xl.id, quantity_available=0))
+        self.db.commit()
+        self.db.refresh(self.product)
+        cards = build_catalog_display_list([self.product])
+        self.assertEqual([c["color_name"] for c in cards], ["أحمر"])
+
+    def test_fully_out_of_stock_product_is_hidden(self):
+        for v in self.db.query(ProductVariant).all():
+            v.quantity_available = 0
+        self.db.commit()
+        self.db.refresh(self.product)
+        self.assertEqual(build_catalog_display_list([self.product]), [])
+
+    def test_deleted_size_is_excluded(self):
+        self.size_xl.deleted_at = datetime(2026, 1, 1)
+        self.db.commit()
+        self.db.refresh(self.product)
+        self.assertEqual(build_catalog_display_list([self.product]), [])
 
     def test_size_match_ignores_case_and_whitespace(self):
         cards = build_catalog_display_list([self.product], size_name="  xl  ")
         self.assertEqual(len(cards), 1)
         self.assertEqual(cards[0]["sizes_list"], ["XL"])
 
-    def test_without_filter_all_sizes_are_rendered(self):
+    def test_without_filter_only_in_stock_sizes_are_rendered(self):
         cards = build_catalog_display_list([self.product])
         self.assertEqual(len(cards), 1)
-        self.assertEqual(sorted(cards[0]["sizes_list"]), ["6 سنوات", "XL"])
+        self.assertEqual(cards[0]["sizes_list"], ["XL"])
 
     def test_unknown_size_yields_no_cards(self):
         """صفر كروت هو ما يجعل الراوتر يردّ 404 برسالة مفهومة بدل ملف فارغ."""
@@ -238,7 +261,7 @@ class TestPdfOutputRespectsSizeFilter(unittest.TestCase):
 
     def test_generated_pdf_is_a_valid_non_empty_file(self):
         buffer = io.BytesIO()
-        generate_catalog_pdf([self.product], buffer, size_name="6 سنوات")
+        generate_catalog_pdf([self.product], buffer, size_name="XL")
         data = buffer.getvalue()
         self.assertTrue(data.startswith(b"%PDF"))
         self.assertGreater(len(data), 1000)

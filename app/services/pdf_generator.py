@@ -121,8 +121,11 @@ def build_catalog_display_list(products, size_name=None, size_names=None):
     من مقاس معاً (أي مقاس من القائمة يُطابق). بدونهما كان تصدير "فلترة حسب
     المقاس" يخرج بكل مقاسات المنتج، فيبدو الفلتر كأنه لم يُطبَّق إطلاقاً.
 
-    ملاحظة: نستبعد المقاسات التي نفدت كميتها (quantity_available <= 0)
-    لأن الكتالوج يجب أن يعكس فقط ما هو متوفر للبيع فعلاً.
+    قاعدة المخزون: الكتالوج يعكس فقط ما هو متوفر للبيع فعلاً.
+    - المقاس الذي نفدت كميته (quantity_available <= 0) لا يظهر.
+    - اللون الذي نفدت كل مقاساته لا يظهر له كرت.
+    - المنتج الذي نفدت كل ألوانه لا يظهر إطلاقاً.
+    (quantity_available صافٍ بعد الحجز، فالمحجوز لطلبات لا يُحسب متوفراً.)
     """
     wanted_sizes = _normalize_wanted_sizes(size_name, size_names)
 
@@ -132,10 +135,11 @@ def build_catalog_display_list(products, size_name=None, size_names=None):
             if getattr(color, 'deleted_at', None):
                 continue
 
-            # نستبعد المتغيرات المحذوفة أو التي نفدت كميتها
+            # نستبعد المتغيرات المحذوفة أو التي نفدت كميتها أو مقاسها محذوف
             variants = [v for v in getattr(color, 'variants', [])
                         if not getattr(v, 'deleted_at', None)
-                        and (getattr(v, 'quantity_available', 0) or 0) > 0]
+                        and (getattr(v, 'quantity_available', 0) or 0) > 0
+                        and not (v.size is not None and getattr(v.size, 'deleted_at', None))]
 
             if wanted_sizes:
                 variants = [v for v in variants

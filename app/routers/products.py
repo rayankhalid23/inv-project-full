@@ -747,7 +747,9 @@ def export_products_pdf(
         return StreamingResponse(
             buffer,
             media_type="application/pdf",
-            headers={"Content-Disposition": "attachment; filename=BELLAGIO_Catalog.pdf"}
+            headers={"Content-Disposition": "attachment; filename=BELLAGIO_Catalog.pdf",
+                     # الكتالوج يتغيّر مع المخزون — لا يُخزَّن أبداً في كاش المتصفح
+                     "Cache-Control": "no-store"}
 
         )
     except Exception as e:

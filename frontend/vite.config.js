@@ -41,9 +41,12 @@ export default defineConfig({
         runtimeCaching: [
           {
             // بيانات الـ API: الشبكة أولاً مع مهلة قصيرة ثم الكاش.
+            // ملفات PDF (كتالوج، تقارير، QR) مستثناة: توليدها يتجاوز مهلة الـ 5 ثوانٍ
+            // فكان الـ SW يرجّع نسخة قديمة من الكاش فيها منتجات نفدت.
             urlPattern: ({ url, request }) =>
               request.method === 'GET' &&
-              /^\/(auth|users|catalogs|sizes|colors|products|variants|inventory|orders|analytics)(\/|$)/.test(url.pathname),
+              /^\/(auth|users|catalogs|sizes|colors|products|variants|inventory|orders|analytics)(\/|$)/.test(url.pathname) &&
+              !/(\/export-pdf$|^\/products\/(all|variant\/\d+|product\/\d+)$)/.test(url.pathname),
             handler: 'NetworkFirst',
             options: {
               cacheName: 'bellagio-api',
