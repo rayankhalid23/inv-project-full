@@ -322,6 +322,7 @@ def get_products_dashboard(
                 total_available=p.total_available or 0,
                 total_reserved=p.total_reserved or 0,
                 total_sold=p.total_sold or 0,
+                show_in_store=bool(getattr(p, "show_in_store", True)),
                 color_images=active_color_images
             ))
 

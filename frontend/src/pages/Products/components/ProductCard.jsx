@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { MoreVertical, Package, Copy, Check, Download, Edit2, Trash2, Tag, Eye, Loader2, AlertCircle, HelpCircle, Store } from 'lucide-react';
 import ProductFormDialog from "./ProductFormDialog";
 import ProductFaqsModal from "./ProductFaqsModal";
@@ -16,6 +16,35 @@ const ProductCard = ({ product, onEdit, onDelete, onDownloadQR, onEditSuccess, c
   const [successMessage, setSuccessMessage] = useState(null);
   const [showConfirm, setShowConfirm] = useState(false); // حالة رسالة التأكيد المخصصة
   const [isFaqsOpen, setIsFaqsOpen] = useState(false);
+  const [isInStore, setIsInStore] = useState(product.show_in_store !== false);
+  const [isTogglingStore, setIsTogglingStore] = useState(false);
+
+  useEffect(() => {
+    setIsInStore(product.show_in_store !== false);
+  }, [product.show_in_store]);
+
+  // إظهار/إخفاء المنتج في المتجر الإلكتروني: يتغير فوراً، ويرجع لحالته إن فشل الحفظ
+  const handleToggleStore = async () => {
+    setShowMenu(false);
+    if (isTogglingStore) return;
+    const nextVal = !isInStore;
+    setIsInStore(nextVal);
+    setIsTogglingStore(true);
+    try {
+      const res = await catalogApi.toggleProductStoreVisibility(product.id);
+      const saved = res?.show_in_store !== undefined ? Boolean(res.show_in_store) : nextVal;
+      setIsInStore(saved);
+      setSuccessMessage(saved ? 'تم عرض المنتج في المتجر الإلكتروني' : 'تم إخفاء المنتج من المتجر الإلكتروني');
+      setTimeout(() => setSuccessMessage(null), 3000);
+      if (onEditSuccess) onEditSuccess();
+    } catch {
+      setIsInStore(!nextVal);
+      setErrorMessage('فشل تحديث حالة العرض في المتجر');
+      setTimeout(() => setErrorMessage(null), 4000);
+    } finally {
+      setIsTogglingStore(false);
+    }
+  };
   
   // حزام الأمان: إذا مرر canManage من الأب نستخدمه، وإلا نقرأ role_id من localStorage
   const isManager = passedCanManage !== undefined
@@ -181,6 +210,15 @@ const ProductCard = ({ product, onEdit, onDelete, onDownloadQR, onEditSuccess, c
                 <Package size={28} strokeWidth={1.5} />
               </div>
             )}
+            {!isInStore && (
+              <span
+                data-testid="hidden-from-store-badge"
+                className="absolute -bottom-1.5 inset-x-1 flex items-center justify-center gap-0.5 px-1 py-0.5 rounded-md bg-slate-700/90 text-white text-[9px] font-black"
+                title="هذا المنتج مخفي من المتجر الإلكتروني"
+              >
+                <Store size={9} /> مخفي بالمتجر
+              </span>
+            )}
           </div>
 
           <div className="flex-1 min-w-0 flex flex-col pt-1">
@@ -229,17 +267,13 @@ const ProductCard = ({ product, onEdit, onDelete, onDownloadQR, onEditSuccess, c
                   )}
                   {isManager && (
                   <button
-                    onClick={async () => {
-                      setShowMenu(false);
-                      try {
-                        await catalogApi.toggleProductStoreVisibility(product.id);
-                        if (onEditSuccess) onEditSuccess();
-                      } catch {}
-                    }}
-                    className="w-full flex items-center justify-between px-4 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors"
+                    onClick={handleToggleStore}
+                    disabled={isTogglingStore}
+                    data-testid="toggle-store-visibility"
+                    className="w-full flex items-center justify-between px-4 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors disabled:opacity-60"
                   >
-                    {product.show_in_store === false ? 'إظهار في المتجر' : 'إخفاء من المتجر'}
-                    <Store size={14} className={product.show_in_store === false ? 'text-slate-400' : 'text-emerald-600'} />
+                    {isInStore ? 'إخفاء من المتجر' : 'إظهار في المتجر'}
+                    <Store size={14} className={isInStore ? 'text-emerald-600' : 'text-slate-400'} />
                   </button>
                   )}
                   <div className="h-px bg-slate-50 mx-2 my-1" />

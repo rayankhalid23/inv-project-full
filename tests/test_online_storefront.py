@@ -181,7 +181,7 @@ def test_public_storefront_order_stock_and_idempotency(storefront_env):
     # تتبع الطلب من الزبون
     st = storefront_router.get_public_storefront_orders_status(
         "bellagio",
-        payload={"orders": [{"order_id": oid, "phone": "0915556677"}]},
+        payload={"orders": [{"order_id": oid, "tracking_token": o1["tracking_token"]}]},
         db=db,
     )
     assert len(st["orders"]) == 1

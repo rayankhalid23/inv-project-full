@@ -7,7 +7,9 @@ from __future__ import annotations
 import os
 import io
 import re
+import copy
 import uuid
+import base64
 import hashlib
 import logging
 import threading
@@ -15,17 +17,26 @@ from decimal import Decimal
 from datetime import datetime, timedelta
 from typing import Optional, List, Any, Dict
 
-from PIL import Image
+from PIL import Image, ImageOps
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request, Body
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.database import get_db
 from app.core.deps import get_current_user, RoleChecker
 from app.core.media import media_dir, build_media_path, normalize_media_path, ensure_media_dirs
 from app.crud.inventory_sync import sync_product_metrics
-from app.models.inventory import Catalog, Product, ProductColor, ProductVariant
+from app.models.inventory import Catalog, Product, ProductColor, ProductVariant, InventoryMovement
 from app.models.order import Order, OrderItem
 from app.models.user import User
+from app.services.storefront_catalog import (
+    serialize_storefront_products,
+    sign_order_token,
+    verify_order_token,
+    map_customer_order_status,
+    compute_delivery_fee,
+)
 from app.models.storefront import (
     StoreProfile,
     StorefrontConfig,
@@ -102,8 +113,22 @@ def _save_storefront_image_file(
     category: str = "storefront",
     max_width: int = 1600,
 ) -> str:
-    ensure_media_dirs()
     raw = upload.file.read()
+    return _save_storefront_image_bytes(
+        db, raw, category=category, max_width=max_width,
+        fallback_content_type=upload.content_type, fallback_filename=upload.filename,
+    )
+
+
+def _save_storefront_image_bytes(
+    db: Session,
+    raw: bytes,
+    category: str = "storefront",
+    max_width: int = 1600,
+    fallback_content_type: Optional[str] = None,
+    fallback_filename: Optional[str] = None,
+) -> str:
+    ensure_media_dirs()
     if not raw:
         raise HTTPException(status_code=400, detail="الملف المرفوع فارغ")
     if len(raw) > 12 * 1024 * 1024:
@@ -111,6 +136,7 @@ def _save_storefront_image_file(
 
     try:
         img = Image.open(io.BytesIO(raw))
+        img = ImageOps.exif_transpose(img)
         if img.mode not in ("RGB", "RGBA"):
             img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
         if img.width > max_width:
@@ -123,8 +149,8 @@ def _save_storefront_image_file(
         ext = "webp"
     except Exception:
         final_bytes = raw
-        content_type = upload.content_type or "image/jpeg"
-        ext = (os.path.splitext(upload.filename or "")[1].lstrip(".") or "jpg").lower()
+        content_type = fallback_content_type or "image/jpeg"
+        ext = (os.path.splitext(fallback_filename or "")[1].lstrip(".") or "jpg").lower()
 
     media_cat = "logo" if category == "logos" else "storefront"
     folder_name = "logos" if media_cat == "logo" else "storefront"
@@ -212,7 +238,136 @@ def _serialize_storefront_config(profile: StoreProfile, cfg: StorefrontConfig) -
         "working_hours": extras.get("working_hours") or "",
         "invoice_policy": profile.invoice_policy or "",
         "order_success_message": extras.get("order_success_message") or "",
+        "phone_primary": profile.phone_primary or "",
     }
+
+
+_DATA_URL_IMAGE_RE = re.compile(r"^data:image/[a-zA-Z0-9.+-]+(?:;[^;,]+)*;base64,(.+)$", re.IGNORECASE | re.DOTALL)
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
+
+def _persist_theme_image(db: Session, value: Any, *, category: str, max_width: int) -> Optional[str]:
+    """صور Base64 داخل التصميم تُحفظ كملفات WebP ويُستبدل بها رابطها حتى لا يتضخم JSON."""
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    if not trimmed:
+        return ""
+    if not trimmed.startswith("data:image/"):
+        return trimmed[:1000]
+    match = _DATA_URL_IMAGE_RE.match(trimmed)
+    if not match:
+        raise HTTPException(status_code=400, detail="صيغة الصورة المرفقة غير صالحة، يرجى إعادة اختيار الصورة.")
+    try:
+        raw = base64.b64decode(re.sub(r"\s+", "", match.group(1)), validate=True)
+        Image.open(io.BytesIO(raw)).verify()
+    except Exception:
+        raise HTTPException(status_code=400, detail="تعذر قراءة الصورة المرفقة، يرجى إعادة اختيارها.")
+    return _save_storefront_image_bytes(db, raw, category=category, max_width=max_width)
+
+
+def _clean_theme_media(db: Session, theme: dict) -> dict:
+    clean = copy.deepcopy(theme)
+    initial = clean.get("initial") if isinstance(clean.get("initial"), dict) else None
+    if initial is not None and "logoUrl" in initial:
+        persisted = _persist_theme_image(db, initial.get("logoUrl"), category="logos", max_width=600)
+        initial["logoUrl"] = persisted or ""
+    hero = clean.get("hero") if isinstance(clean.get("hero"), dict) else None
+    if hero is not None:
+        cache: Dict[str, str] = {}
+
+        def _hero_img(val: Any) -> Optional[str]:
+            if isinstance(val, str) and val in cache:
+                return cache[val]
+            res = _persist_theme_image(db, val, category="storefront", max_width=1600)
+            if isinstance(val, str) and res:
+                cache[val] = res
+            return res or None
+
+        if isinstance(hero.get("images"), list):
+            imgs = [x for x in (_hero_img(i) for i in hero["images"][:5]) if x]
+            hero["images"] = imgs
+            if imgs:
+                hero["bgImage"] = imgs[0]
+            elif isinstance(hero.get("bgImage"), str):
+                hero["bgImage"] = _hero_img(hero["bgImage"]) or ""
+        elif isinstance(hero.get("bgImage"), str):
+            hero["bgImage"] = _hero_img(hero["bgImage"]) or ""
+    return clean
+
+
+def _apply_theme_to_store(db: Session, profile: StoreProfile, cfg: StorefrontConfig, theme_in: dict) -> None:
+    """مزامنة التصميم الكامل (الصيغة المتداخلة initial/hero/…) مع بيانات المتجر الأساسية."""
+    theme = _clean_theme_media(db, theme_in)
+    initial = theme.get("initial") if isinstance(theme.get("initial"), dict) else {}
+
+    name = str(initial.get("storeName") or "").strip()
+    if name:
+        profile.store_name = name[:255]
+    if initial.get("tagline") is not None:
+        profile.store_tagline = str(initial.get("tagline") or "").strip()[:255]
+    category = str(initial.get("category") or "").strip()
+    if category:
+        profile.store_category = category[:100]
+        cfg.store_category = profile.store_category
+    color = str(initial.get("primaryColor") or "").strip()
+    if _HEX_COLOR_RE.match(color):
+        profile.primary_color = color
+        cfg.primary_color = color
+    if "logoUrl" in initial:
+        profile.logo_url = initial.get("logoUrl") or None
+    if initial.get("fontFamily"):
+        cfg.font_family = str(initial["fontFamily"])[:80]
+
+    def _tpl(section: str, current: Optional[int]) -> int:
+        sec = theme.get(section) if isinstance(theme.get(section), dict) else {}
+        try:
+            return int(sec.get("template") or current or 1)
+        except (TypeError, ValueError):
+            return int(current or 1)
+
+    cfg.header_template = _tpl("header", cfg.header_template)
+    cfg.hero_template = _tpl("hero", cfg.hero_template)
+    cfg.products_template = _tpl("products", cfg.products_template)
+    cfg.product_details_template = _tpl("productDetails", cfg.product_details_template)
+    cfg.footer_template = _tpl("footer", cfg.footer_template)
+
+    checkout = theme.get("checkout") if isinstance(theme.get("checkout"), dict) else {}
+    cart = theme.get("cart") if isinstance(theme.get("cart"), dict) else {}
+    fee_raw = checkout.get("insideCityFee") if checkout.get("insideCityFee") is not None else cart.get("deliveryFee")
+    if fee_raw is not None:
+        try:
+            cfg.delivery_fee = Decimal(str(max(0.0, float(fee_raw))))
+        except (TypeError, ValueError):
+            pass
+    products_cfg = theme.get("products") if isinstance(theme.get("products"), dict) else {}
+    if "showFilters" in products_cfg:
+        cfg.show_filters = bool(products_cfg.get("showFilters"))
+
+    footer = theme.get("footer") if isinstance(theme.get("footer"), dict) else {}
+    phones = footer.get("phones") if isinstance(footer.get("phones"), list) else []
+    nums = [str(p.get("number") or "").strip() for p in phones if isinstance(p, dict)]
+    nums = [n for n in nums if n]
+    if nums:
+        profile.phone_primary = nums[0][:30]
+        profile.phone_secondary = nums[1][:30] if len(nums) > 1 else ""
+    if checkout.get("successMessage") is not None or footer:
+        extras = dict(profile.store_theme) if isinstance(profile.store_theme, dict) else {}
+        if checkout.get("successMessage") is not None:
+            extras["order_success_message"] = str(checkout.get("successMessage") or "")
+        if phones:
+            extras["phones"] = phones
+        if isinstance(footer.get("branches"), list):
+            extras["branches"] = footer["branches"]
+        if isinstance(footer.get("socials"), list):
+            extras["socials"] = footer["socials"]
+        if footer.get("workingHours") is not None:
+            extras["working_hours"] = footer.get("workingHours") or ""
+        profile.store_theme = extras
+        flag_modified(profile, "store_theme")
+
+    cfg.theme_json = theme
+    flag_modified(cfg, "theme_json")
 
 
 # =============================================================================
@@ -320,7 +475,9 @@ def get_my_storefront_config(
 ):
     profile = _get_or_create_store_profile(db)
     cfg = _get_or_create_storefront_config(db, profile)
-    return _serialize_storefront_config(profile, cfg)
+    data = _serialize_storefront_config(profile, cfg)
+    data["products"] = serialize_storefront_products(db)
+    return data
 
 
 @router.put("/storefront/my-config")
@@ -334,39 +491,20 @@ def update_my_storefront_config(
 
     theme_in = payload.get("store_theme") or payload.get("theme_json") or payload.get("config")
     if isinstance(theme_in, dict):
-        cfg.theme_json = theme_in
-        if theme_in.get("primaryColor"):
-            cfg.primary_color = str(theme_in["primaryColor"])[:20]
-            profile.primary_color = cfg.primary_color
-        if theme_in.get("fontFamily"):
-            cfg.font_family = str(theme_in["fontFamily"])[:80]
-        if theme_in.get("storeName"):
-            profile.store_name = str(theme_in["storeName"]).strip()[:255]
-        if isinstance(theme_in.get("header"), dict) and theme_in["header"].get("template"):
-            cfg.header_template = int(theme_in["header"]["template"])
-        if isinstance(theme_in.get("hero"), dict) and theme_in["hero"].get("template"):
-            cfg.hero_template = int(theme_in["hero"]["template"])
-        if isinstance(theme_in.get("products"), dict) and theme_in["products"].get("template"):
-            cfg.products_template = int(theme_in["products"]["template"])
-        if isinstance(theme_in.get("productDetails"), dict) and theme_in["productDetails"].get("template"):
-            cfg.product_details_template = int(theme_in["productDetails"]["template"])
-        if isinstance(theme_in.get("footer"), dict) and theme_in["footer"].get("template"):
-            cfg.footer_template = int(theme_in["footer"]["template"])
-        if theme_in.get("deliveryFee") is not None:
-            try:
-                cfg.delivery_fee = Decimal(str(max(0.0, float(theme_in["deliveryFee"]))))
-            except Exception:
-                pass
-        if "showFilters" in theme_in:
-            cfg.show_filters = bool(theme_in["showFilters"])
+        _apply_theme_to_store(db, profile, cfg, theme_in)
 
-    for col in ("primary_color", "font_family", "store_category"):
-        if payload.get(col):
-            setattr(cfg, col, str(payload[col])[:100])
-    if payload.get("primary_color"):
-        profile.primary_color = str(payload["primary_color"])[:20]
+    if payload.get("font_family"):
+        cfg.font_family = str(payload["font_family"])[:80]
+    if payload.get("store_category"):
+        cfg.store_category = str(payload["store_category"])[:100]
+        profile.store_category = cfg.store_category
+    if payload.get("primary_color") and _HEX_COLOR_RE.match(str(payload["primary_color"]).strip()):
+        profile.primary_color = str(payload["primary_color"]).strip()
+        cfg.primary_color = profile.primary_color
     if payload.get("store_name"):
         profile.store_name = str(payload["store_name"]).strip()[:255]
+    if payload.get("store_tagline") is not None and "store_tagline" in payload:
+        profile.store_tagline = str(payload["store_tagline"] or "").strip()[:255]
     if "is_storefront_enabled" in payload:
         profile.is_storefront_enabled = bool(payload["is_storefront_enabled"])
     if payload.get("delivery_fee") is not None:
@@ -421,88 +559,56 @@ def get_public_storefront(
         raise HTTPException(status_code=404, detail="المتجر الإلكتروني مغلق مؤقتاً")
 
     cfg = _get_or_create_storefront_config(db, profile)
+    products_out = serialize_storefront_products(db)
 
-    visible_catalogs = (
-        db.query(Catalog)
-        .filter(
-            Catalog.deleted_at.is_(None),
-            Catalog.is_active.is_(True),
-            Catalog.show_in_store.is_(True),
-        )
-        .order_by(Catalog.name.asc())
-        .all()
-    )
-    visible_catalog_ids = [c.id for c in visible_catalogs]
+    seen_catalogs: Dict[int, str] = {}
+    for p in products_out:
+        if p["catalog_id"] not in seen_catalogs:
+            seen_catalogs[p["catalog_id"]] = p["catalog_name"]
+    catalogs_out = [{"id": cid, "name": name} for cid, name in sorted(seen_catalogs.items(), key=lambda x: x[1])]
 
-    products_out = []
-    if visible_catalog_ids:
-        products = (
-            db.query(Product)
-            .options(
-                joinedload(Product.catalog),
-                joinedload(Product.colors).joinedload(ProductColor.variants).joinedload(ProductVariant.size),
-            )
-            .filter(
-                Product.deleted_at.is_(None),
-                Product.show_in_store.is_(True),
-                Product.catalog_id.in_(visible_catalog_ids),
-            )
-            .order_by(Product.id.desc())
-            .all()
-        )
-        for p in products:
-            colors_out = []
-            total_avail = 0
-            for c in p.colors:
-                if c.deleted_at is not None:
-                    continue
-                variants_out = []
-                for v in c.variants:
-                    if v.deleted_at is not None:
-                        continue
-                    qty = max(0, int(v.quantity_available or 0))
-                    total_avail += qty
-                    variants_out.append({
-                        "id": v.id,
-                        "size_id": v.size_id,
-                        "size_name": v.size.name if v.size else "موحد",
-                        "quantity_available": qty,
-                        "variant_sku": v.variant_sku,
-                    })
-                if variants_out:
-                    colors_out.append({
-                        "id": c.id,
-                        "color_name": c.color_name,
-                        "color_image": normalize_media_path(c.color_image),
-                        "variants": variants_out,
-                    })
-            if not colors_out:
-                continue
-            products_out.append({
-                "id": p.id,
-                "catalog_id": p.catalog_id,
-                "catalog_name": p.catalog.name if p.catalog else "",
-                "name": p.name,
-                "code": p.code,
-                "description": p.description or "",
-                "main_image": normalize_media_path(p.main_image),
-                "selling_price": float(p.selling_price or 0),
-                "total_available": total_avail,
-                "faqs": p.faqs if isinstance(p.faqs, list) else [],
-                "colors": colors_out,
-            })
-
-    catalogs_out = [
-        {"id": c.id, "name": c.name}
-        for c in visible_catalogs
-        if any(p["catalog_id"] == c.id for p in products_out)
-    ]
+    store_data = _serialize_store_profile(profile, cfg)
+    store_data["store_theme"] = dict(cfg.theme_json) if isinstance(cfg.theme_json, dict) else {}
+    store_data["theme_version"] = int(cfg.theme_version or 1)
 
     return {
-        "store": _serialize_store_profile(profile, cfg),
+        "store": store_data,
         "storefront_config": _serialize_storefront_config(profile, cfg),
         "catalogs": catalogs_out,
         "products": products_out,
+    }
+
+
+def _storefront_acting_user_id(db: Session) -> Optional[int]:
+    """حركات المخزون تتطلب مستخدماً: نسجّلها باسم أول مدير نشط (أقل role_id)."""
+    row = (
+        db.query(User.id)
+        .filter(User.deleted_at.is_(None))
+        .order_by(User.role_id.asc(), User.id.asc())
+        .first()
+    )
+    return int(row.id) if row else None
+
+
+def _repeated_order_response(order: Order, phones: List[str]) -> dict:
+    order_phones = order.customer_phones if isinstance(order.customer_phones, list) else [str(order.customer_phones or "")]
+    if phones and not any(_phones_match(ph, op) for ph in phones for op in order_phones):
+        raise HTTPException(status_code=409, detail="رمز الطلب مستعمل. حدّث الصفحة وحاول من جديد.")
+    total = float(order.total_price or 0)
+    fee = float(order.delivery_fee or 0)
+    return {
+        "status": "success",
+        "order_id": order.id,
+        "id": order.id,
+        "tracking_token": sign_order_token(order.id),
+        "subtotal": total - fee,
+        "subtotal_price": total - fee,
+        "delivery_fee": fee,
+        "delivery_info": order.delivery_info,
+        "total_price": total,
+        "duplicate": True,
+        "created_at": order.created_at.isoformat() if order.created_at else None,
+        "message": f"✅ طلبك #{order.id} مسجّل بالفعل.",
     }
 
 
@@ -518,20 +624,6 @@ def create_public_storefront_order(
 
     cfg = _get_or_create_storefront_config(db, profile)
 
-    # 1. حماية منع التكرار (Idempotency)
-    idem_key = str(payload.get("idempotency_key") or "").strip()[:64] or None
-    if idem_key:
-        existing = db.query(Order).filter(Order.idempotency_key == idem_key).first()
-        if existing:
-            return {
-                "order_id": existing.id,
-                "status": existing.status,
-                "total_price": float(existing.total_price or 0),
-                "delivery_fee": float(existing.delivery_fee or 0),
-                "duplicate": True,
-                "message": "تم استلام طلبك بنجاح",
-            }
-
     customer_name = str(payload.get("customer_name") or "").strip()
     if len(customer_name) < 2:
         raise HTTPException(status_code=422, detail="يرجى إدخال اسم الزبون بشكل صحيح")
@@ -543,92 +635,135 @@ def create_public_storefront_order(
         phones = [str(p).strip() for p in raw_phones if str(p or "").strip()]
     else:
         phones = []
-    if not phones and payload.get("customer_phone"):
-        phones = [str(payload["customer_phone"]).strip()]
-    if not phones:
+    primary_phone = str(payload.get("customer_phone") or "").strip()
+    if primary_phone and primary_phone not in phones:
+        phones.insert(0, primary_phone)
+    phones = [p[:30] for p in phones][:3]
+    if not phones or len(re.sub(r"\D+", "", phones[0])) < 8:
         raise HTTPException(status_code=422, detail="يرجى إدخال رقم هاتف صحيح للتواصل")
 
+    # 1. منع تكرار نفس الطلب عند إعادة الإرسال (المتصفح يرسل client_request_id لكل محاولة)
+    idem_key = str(payload.get("client_request_id") or payload.get("idempotency_key") or "").strip()[:64] or None
+    if idem_key:
+        existing = db.query(Order).filter(Order.idempotency_key == idem_key).first()
+        if existing:
+            return _repeated_order_response(existing, phones)
+
+    fulfillment = str(payload.get("fulfillment_method") or "delivery").strip().lower()
+    is_pickup = fulfillment == "pickup"
     city = str(payload.get("customer_city") or payload.get("city") or "").strip()[:100]
     area = str(payload.get("customer_area") or payload.get("area") or "").strip()[:255]
-    raw_address = str(payload.get("address") or "").strip()
-    full_address = raw_address or " - ".join([x for x in (city, area) if x])
-    if not full_address:
-        raise HTTPException(status_code=422, detail="يرجى إدخال عنوان التوصيل")
+    if is_pickup:
+        full_address = "استلام من الفرع"
+    else:
+        raw_address = str(payload.get("address") or payload.get("customer_address") or "").strip()
+        full_address = " - ".join([x for x in (city, area or raw_address) if x])
+        if not full_address:
+            raise HTTPException(status_code=422, detail="يرجى إدخال عنوان التوصيل")
 
     items_in = payload.get("items") or []
     if not isinstance(items_in, list) or not items_in:
         raise HTTPException(status_code=422, detail="سلة المشتريات فارغة")
 
-    # 2. التحقق من المخزون وحجزه ذرياً
+    # دمج تكرار نفس المقاس في السلة قبل الحجز
+    qty_by_variant: Dict[int, int] = {}
+    for entry in items_in:
+        if not isinstance(entry, dict):
+            raise HTTPException(status_code=422, detail="بيانات المنتج أو الكمية غير صالحة")
+        try:
+            vid = int(entry.get("variant_id") or 0)
+            qty = int(entry.get("quantity") or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="بيانات المنتج أو الكمية غير صالحة")
+        if vid <= 0 or qty <= 0:
+            raise HTTPException(status_code=422, detail="يرجى اختيار المقاس واللون لكل منتج في السلة")
+        qty_by_variant[vid] = qty_by_variant.get(vid, 0) + qty
+
+    acting_user_id = _storefront_acting_user_id(db)
+
+    # 2. حجز المخزون ذرياً: قفل كل مقاس (بترتيب ثابت لمنع التعارض) ثم التحقق والخصم
     resolved_items = []
     subtotal = Decimal("0.00")
     affected_product_ids = set()
-
-    for entry in items_in:
-        vid = entry.get("variant_id")
-        qty = int(entry.get("quantity") or 0)
-        if not vid or qty <= 0:
-            raise HTTPException(status_code=422, detail="بيانات المنتج أو الكمية غير صالحة")
-        variant = (
-            db.query(ProductVariant)
-            .options(joinedload(ProductVariant.color).joinedload(ProductColor.product))
-            .filter(ProductVariant.id == int(vid), ProductVariant.deleted_at.is_(None))
-            .first()
-        )
-        if not variant or not variant.color or not variant.color.product or variant.color.product.deleted_at is not None:
-            raise HTTPException(status_code=404, detail="أحد المنتجات المختارة لم يعد متاحاً")
-        if int(variant.quantity_available or 0) < qty:
-            raise HTTPException(
-                status_code=409,
-                detail=f"الكمية المتوفرة من «{variant.color.product.name}» غير كافية (المتوفر: {variant.quantity_available})",
-            )
-        unit_price = Decimal(str(variant.color.product.selling_price or 0))
-        subtotal += unit_price * qty
-        resolved_items.append((variant, variant.color.product, qty, unit_price))
-        affected_product_ids.add(variant.color.product.id)
-
-    delivery_fee = Decimal(str(cfg.delivery_fee if cfg.delivery_fee is not None else 0))
-    if payload.get("delivery_fee") is not None:
-        try:
-            delivery_fee = Decimal(str(max(0.0, float(payload["delivery_fee"]))))
-        except Exception:
-            pass
-    total_price = subtotal + delivery_fee
-
-    lat = payload.get("customer_latitude")
-    lng = payload.get("customer_longitude")
     try:
-        lat_val = Decimal(str(lat)) if lat is not None and str(lat) != "" else None
-        lng_val = Decimal(str(lng)) if lng is not None and str(lng) != "" else None
-    except Exception:
-        lat_val, lng_val = None, None
+        for vid in sorted(qty_by_variant):
+            qty = qty_by_variant[vid]
+            variant = (
+                db.query(ProductVariant)
+                .filter(ProductVariant.id == vid, ProductVariant.deleted_at.is_(None))
+                .with_for_update()
+                .first()
+            )
+            color = variant.color if variant else None
+            product = color.product if color else None
+            catalog = product.catalog if product else None
+            if (
+                not variant or not color or color.deleted_at is not None
+                or not product or product.deleted_at is not None
+                or not bool(product.show_in_store)
+                or not catalog or catalog.deleted_at is not None
+                or not bool(catalog.is_active) or not bool(catalog.show_in_store)
+            ):
+                raise HTTPException(status_code=404, detail="أحد المنتجات المختارة لم يعد متاحاً في المتجر")
+            available = int(variant.quantity_available or 0)
+            if available < qty:
+                size_name = variant.size.name if variant.size else ""
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"الكمية المتوفرة من «{product.name}» ({color.color_name} {size_name}) غير كافية — المتوفر: {available}",
+                )
+            unit_price = Decimal(str(product.selling_price or 0))
+            subtotal += unit_price * qty
+            resolved_items.append((variant, product, qty, unit_price))
+            affected_product_ids.add(product.id)
 
-    new_order = Order(
-        customer_name=customer_name[:255],
-        customer_phones=phones,
-        address=full_address[:255],
-        customer_city=city or None,
-        customer_area=area or None,
-        customer_latitude=lat_val,
-        customer_longitude=lng_val,
-        social_media_source="المتجر الإلكتروني",
-        notes=str(payload.get("notes") or "").strip() or None,
-        total_price=total_price,
-        delivery_fee=delivery_fee,
-        status="pending",
-        order_source="storefront",
-        order_kind="normal",
-        idempotency_key=idem_key,
-        shipping_provider="custom",
-    )
-    db.add(new_order)
-    db.flush()
+        theme = cfg.theme_json if isinstance(cfg.theme_json, dict) else {}
+        if "storeName" in theme:
+            # تصميم قديم بالصيغة المسطحة: الواجهة تتجاهله وتستخدم القيم الافتراضية، فنفعل مثلها
+            theme = {}
+        delivery_fee, delivery_info = compute_delivery_fee(
+            theme, cfg.delivery_fee, subtotal=subtotal, city=city, is_pickup=is_pickup,
+        )
+        total_price = subtotal + delivery_fee
 
-    for variant, product, qty, unit_price in resolved_items:
-        variant.quantity_available = int(variant.quantity_available or 0) - qty
-        variant.quantity_reserved = int(variant.quantity_reserved or 0) + qty
-        db.add(
-            OrderItem(
+        lat_val = lng_val = None
+        if not is_pickup:
+            try:
+                lat = float(payload.get("customer_latitude"))
+                lng = float(payload.get("customer_longitude"))
+                if -90 <= lat <= 90 and -180 <= lng <= 180:
+                    lat_val, lng_val = Decimal(f"{lat:.7f}"), Decimal(f"{lng:.7f}")
+            except (TypeError, ValueError):
+                pass
+
+        notes = str(payload.get("notes") or "").strip()
+        new_order = Order(
+            customer_name=customer_name[:255],
+            customer_phones=phones,
+            address=full_address[:255],
+            customer_city=(city or None) if not is_pickup else None,
+            customer_area=(area or None) if not is_pickup else None,
+            customer_latitude=lat_val,
+            customer_longitude=lng_val,
+            social_media_source="المتجر الإلكتروني",
+            notes=notes or None,
+            total_price=total_price,
+            delivery_fee=delivery_fee,
+            delivery_info=delivery_info[:255],
+            status="pending",
+            order_source="storefront",
+            order_kind="normal",
+            idempotency_key=idem_key,
+            shipping_provider="custom",
+        )
+        db.add(new_order)
+        db.flush()
+
+        for variant, product, qty, unit_price in resolved_items:
+            q_before = int(variant.quantity_available or 0)
+            variant.quantity_available = q_before - qty
+            variant.quantity_reserved = int(variant.quantity_reserved or 0) + qty
+            db.add(OrderItem(
                 order_id=new_order.id,
                 variant_id=variant.id,
                 product_id=product.id,
@@ -636,26 +771,49 @@ def create_public_storefront_order(
                 picked_quantity=0,
                 price_at_order=unit_price,
                 item_direction="outbound",
-            )
+            ))
+            if acting_user_id:
+                db.add(InventoryMovement(
+                    variant_id=variant.id,
+                    product_id=product.id,
+                    user_id=acting_user_id,
+                    movement_type="sale",
+                    quantity_change=qty,
+                    quantity_before=q_before,
+                    quantity_after=int(variant.quantity_available),
+                    related_order_id=new_order.id,
+                    notes=f"Order #{new_order.id} - Storefront",
+                ))
+
+        db.flush()
+        for pid in affected_product_ids:
+            sync_product_metrics(db, pid)
+
+        create_store_notification(
+            db,
+            title=f"🔥 طلب جديد من المتجر الإلكتروني #{new_order.id}",
+            body=f"طلب جديد من {customer_name} بقيمة {float(total_price):.0f} د.ل — ينتظر المراجعة والتجهيز.",
+            category="order",
+            priority="normal",
+            min_role_level="all",
+            action_url=f"/sales?order={new_order.id}",
+            commit=False,
         )
+        db.commit()
+    except IntegrityError:
+        # وصلت نسختان من نفس الطلب في نفس اللحظة: الأولى حُفظت، وهذه تُلغى كاملة مع خصمها
+        db.rollback()
+        if idem_key:
+            existing = db.query(Order).filter(Order.idempotency_key == idem_key).first()
+            if existing:
+                return _repeated_order_response(existing, phones)
+        raise
+    except Exception:
+        db.rollback()
+        raise
 
-    for pid in affected_product_ids:
-        sync_product_metrics(db, pid)
-
-    create_store_notification(
-        db,
-        title=f"🔥 طلب جديد من المتجر الإلكتروني #{new_order.id}",
-        body=f"طلب جديد من {customer_name} بقيمة {float(total_price):.0f} د.ل — ينتظر المراجعة والتجهيز.",
-        category="order",
-        priority="normal",
-        min_role_level="all",
-        action_url=f"/sales?order={new_order.id}",
-        commit=False,
-    )
-    db.commit()
     db.refresh(new_order)
 
-    # إشعار لحظي + Web Push في الخلفية بدون تأخير استجابة الزبون
     broadcast_live_event_sync(
         "new_storefront_order",
         {
@@ -673,14 +831,45 @@ def create_public_storefront_order(
 
     extras = profile.store_theme if isinstance(profile.store_theme, dict) else {}
     return {
+        "status": "success",
         "order_id": new_order.id,
         "id": new_order.id,
-        "status": new_order.status,
+        "tracking_token": sign_order_token(new_order.id),
+        "order_status": new_order.status,
         "subtotal": float(subtotal),
+        "subtotal_price": float(subtotal),
         "delivery_fee": float(delivery_fee),
+        "delivery_info": new_order.delivery_info,
         "total_price": float(total_price),
         "created_at": new_order.created_at.isoformat() if new_order.created_at else datetime.utcnow().isoformat(),
         "message": extras.get("order_success_message") or "تم استلام طلبك بنجاح! سنتواصل معك قريباً لتأكيد التوصيل.",
+    }
+
+
+def _order_item_summary(it: OrderItem) -> dict:
+    variant = it.variant
+    color = variant.color if variant else None
+    img = None
+    if color and color.color_image:
+        img = normalize_media_path(color.color_image)
+    elif it.product and it.product.main_image:
+        img = normalize_media_path(it.product.main_image)
+    return {
+        "id": it.id,
+        "product_id": it.product_id,
+        "variant_id": it.variant_id,
+        "name": it.product.name if it.product else "منتج",
+        "product_name": it.product.name if it.product else "منتج",
+        "colorName": color.color_name if color else None,
+        "sizeName": variant.size.name if variant and variant.size else None,
+        "image": img,
+        "qty": int(it.quantity or 0),
+        "quantity": int(it.quantity or 0),
+        "delivered_quantity": int(it.delivered_quantity) if it.delivered_quantity is not None else None,
+        "returned_quantity": int(it.returned_quantity or 0),
+        "item_direction": it.item_direction or "outbound",
+        "unit_price": float(it.price_at_order or 0),
+        "price_at_order": float(it.price_at_order or 0),
     }
 
 
@@ -690,45 +879,60 @@ def get_public_storefront_orders_status(
     payload: dict = Body(...),
     db: Session = Depends(get_db),
 ):
+    """حالة طلبات الزبون المحفوظة على جهازه — فقط بالطلبات التي يملك رمز تتبّعها الموقّع."""
     req_orders = payload.get("orders") or []
     if not isinstance(req_orders, list):
         return {"orders": []}
 
-    results = []
+    valid_ids: List[int] = []
     for entry in req_orders[:30]:
+        if not isinstance(entry, dict):
+            continue
         oid = entry.get("order_id") or entry.get("id")
-        phone = entry.get("phone") or ""
-        if not oid or not str(oid).isdigit():
+        try:
+            oid = int(oid)
+        except (TypeError, ValueError):
             continue
-        order = (
-            db.query(Order)
-            .options(joinedload(Order.items).joinedload(OrderItem.product))
-            .filter(Order.id == int(oid), Order.deleted_at.is_(None))
-            .first()
+        if verify_order_token(oid, entry.get("tracking_token")):
+            valid_ids.append(oid)
+    if not valid_ids:
+        return {"orders": []}
+
+    rows = (
+        db.query(Order)
+        .options(
+            joinedload(Order.delivery_employee),
+            joinedload(Order.items).joinedload(OrderItem.product),
+            joinedload(Order.items).joinedload(OrderItem.variant).joinedload(ProductVariant.color),
+            joinedload(Order.items).joinedload(OrderItem.variant).joinedload(ProductVariant.size),
         )
-        if not order:
-            continue
-        order_phones = order.customer_phones if isinstance(order.customer_phones, list) else [str(order.customer_phones or "")]
-        if phone and not any(_phones_match(phone, op) for op in order_phones):
-            continue
+        .filter(Order.id.in_(valid_ids), Order.deleted_at.is_(None))
+        .order_by(Order.created_at.desc())
+        .all()
+    )
+
+    results = []
+    for order in rows:
+        has_private_driver = bool(order.delivery_employee_id and order.delivery_employee)
+        meta = map_customer_order_status(order.status, order.delivery_status, has_private_driver)
+        driver = None
+        if (
+            has_private_driver
+            and (order.status or "").lower() == "shipped"
+            and (order.delivery_status or "").lower() in ("picked_up", "on_hold")
+        ):
+            driver = {"name": order.delivery_employee.name, "phone": getattr(order.delivery_employee, "phone", None)}
         results.append({
             "order_id": order.id,
-            "status": order.status,
-            "delivery_status": order.delivery_status,
-            "total_price": float(order.total_price or 0),
+            **meta,
+            "order_kind": order.order_kind or "normal",
+            "parent_order_id": order.parent_order_id,
             "delivery_fee": float(order.delivery_fee or 0),
+            "total_price": float(order.total_price or 0),
+            "tracking_number": order.tracking_number,
+            "delivery_driver": driver,
+            "items": [_order_item_summary(it) for it in (order.items or []) if it.deleted_at is None],
             "created_at": order.created_at.isoformat() if order.created_at else None,
-            "items": [
-                {
-                    "id": it.id,
-                    "product_id": it.product_id,
-                    "variant_id": it.variant_id,
-                    "product_name": it.product.name if it.product else "",
-                    "quantity": int(it.quantity or 0),
-                    "price_at_order": float(it.price_at_order or 0),
-                }
-                for it in order.items
-            ],
         })
     return {"orders": results}
 
@@ -740,19 +944,93 @@ def create_public_return_exchange(
     payload: dict = Body(...),
     db: Session = Depends(get_db),
 ):
-    parent = db.query(Order).filter(Order.id == order_id, Order.deleted_at.is_(None)).first()
+    """طلب استرجاع/استبدال من الزبون على طلب مكتمل؛ يُسجَّل كطلب «قيد المراجعة» يعالجه فريق المبيعات."""
+    if not verify_order_token(order_id, payload.get("tracking_token")):
+        raise HTTPException(status_code=403, detail="تعذر التحقق من صلاحية الوصول لهذه الطلبية.")
+
+    parent = (
+        db.query(Order)
+        .options(
+            joinedload(Order.items).joinedload(OrderItem.product),
+            joinedload(Order.items).joinedload(OrderItem.variant).joinedload(ProductVariant.color),
+            joinedload(Order.items).joinedload(OrderItem.variant).joinedload(ProductVariant.size),
+        )
+        .filter(Order.id == order_id, Order.deleted_at.is_(None))
+        .first()
+    )
     if not parent:
         raise HTTPException(status_code=404, detail="الطلب الأصلي غير موجود")
+    if (parent.status or "").lower() != "delivered":
+        raise HTTPException(status_code=400, detail="يمكن طلب الاسترجاع أو الاستبدال للطلبات المكتملة فقط.")
 
-    phone = str(payload.get("phone") or "").strip()
-    parent_phones = parent.customer_phones if isinstance(parent.customer_phones, list) else [str(parent.customer_phones or "")]
-    if phone and not any(_phones_match(phone, op) for op in parent_phones):
-        raise HTTPException(status_code=403, detail="رقم الهاتف غير مطابق للطلب")
+    return_in = payload.get("return_items") or []
+    exchange_in = payload.get("exchange_items") or []
+    if not isinstance(return_in, list) or not isinstance(exchange_in, list) or (not return_in and not exchange_in):
+        raise HTTPException(status_code=400, detail="يرجى اختيار قطعة واحدة على الأقل للاسترجاع أو الاستبدال.")
 
-    mode = str(payload.get("request_mode") or "return").strip().lower()
-    if mode not in ("return", "exchange"):
-        mode = "return"
+    orig_items = {
+        it.id: it for it in (parent.items or [])
+        if it.deleted_at is None and (it.item_direction or "outbound") == "outbound"
+    }
+    from app.services.delivery_service import get_already_returned_map
+    already_returned = get_already_returned_map(db, parent.id)
+    inbound_rows = []
+    inbound_sum = Decimal("0.00")
+    for r in return_in:
+        try:
+            it = orig_items.get(int(r.get("order_item_id")))
+            qty = int(r.get("quantity") or 0)
+        except (TypeError, ValueError, AttributeError):
+            it, qty = None, 0
+        if not it:
+            raise HTTPException(status_code=400, detail="أحد المنتجات المختارة للإرجاع غير موجود في الطلبية الأصلية.")
+        # نفس قاعدة شاشة الاسترجاع عند الموظف: الكمية المستلمة إن سُجّلت وإلا المطلوبة، ناقص ما أُرجع سابقاً
+        delivered = int(it.delivered_quantity or 0)
+        max_qty = delivered if delivered > 0 else int(it.quantity or 0)
+        max_qty -= already_returned.get(it.variant_id, 0)
+        already_returned[it.variant_id] = already_returned.get(it.variant_id, 0) + max(qty, 0)
+        if qty <= 0 or qty > max_qty:
+            raise HTTPException(status_code=400, detail="كمية الإرجاع المحددة غير صالحة.")
+        unit_p = Decimal(str(it.price_at_order or 0))
+        inbound_sum += unit_p * qty
+        inbound_rows.append((it, qty, unit_p))
+
+    outbound_rows = []
+    outbound_sum = Decimal("0.00")
+    for e in exchange_in:
+        try:
+            vid = int(e.get("variant_id"))
+            qty = int(e.get("quantity") or 0)
+        except (TypeError, ValueError, AttributeError):
+            vid, qty = 0, 0
+        var = (
+            db.query(ProductVariant)
+            .options(joinedload(ProductVariant.color).joinedload(ProductColor.product), joinedload(ProductVariant.size))
+            .filter(ProductVariant.id == vid, ProductVariant.deleted_at.is_(None))
+            .first()
+        ) if vid > 0 else None
+        prod = var.color.product if var and var.color else None
+        if not var or not prod or prod.deleted_at is not None:
+            raise HTTPException(status_code=400, detail="أحد المتغيرات البديلة غير متوفر حالياً في المتجر.")
+        if qty <= 0:
+            raise HTTPException(status_code=400, detail="كمية القطعة البديلة غير صالحة.")
+        unit_p = Decimal(str(prod.selling_price or 0))
+        outbound_sum += unit_p * qty
+        outbound_rows.append((var, prod, qty, unit_p))
+
+    mode_req = str(payload.get("request_mode") or "").strip().lower()
+    if outbound_rows and inbound_rows:
+        order_kind = "mixed" if (mode_req == "mixed" or len(inbound_rows) > len(outbound_rows)) else "exchange"
+    elif outbound_rows:
+        order_kind = "exchange"
+    else:
+        order_kind = "return"
+
+    delivery_fee = Decimal(str(parent.delivery_fee or 0))
+    net_total = (outbound_sum - inbound_sum + delivery_fee).quantize(Decimal("0.01"))
+    kind_ar = "استبدال وإرجاع" if order_kind == "mixed" else ("استبدال" if order_kind == "exchange" else "استرجاع")
     reason = str(payload.get("notes") or payload.get("reason") or "").strip()
+    auto_note = f"طلب {kind_ar} من المتجر مرتبط بالطلبية #{parent.id}"
 
     req_order = Order(
         customer_name=parent.customer_name,
@@ -760,22 +1038,31 @@ def create_public_return_exchange(
         address=parent.address,
         customer_city=parent.customer_city,
         customer_area=parent.customer_area,
+        customer_latitude=parent.customer_latitude,
+        customer_longitude=parent.customer_longitude,
         social_media_source="المتجر الإلكتروني",
-        notes=f"طلب {'استبدال' if mode == 'exchange' else 'استرجاع'} من المتجر للطلب #{parent.id}" + (f" — {reason}" if reason else ""),
-        total_price=Decimal("0.00"),
-        delivery_fee=Decimal("0.00"),
+        notes=f"{auto_note} — {reason}" if reason else auto_note,
+        total_price=net_total,
+        delivery_fee=delivery_fee,
         status="pending",
         order_source="storefront",
-        order_kind=mode,
+        order_kind=order_kind,
         parent_order_id=parent.id,
     )
     db.add(req_order)
     db.flush()
 
+    for var, prod, qty, unit_p in outbound_rows:
+        db.add(OrderItem(order_id=req_order.id, variant_id=var.id, product_id=prod.id, quantity=qty,
+                         picked_quantity=0, price_at_order=unit_p, item_direction="outbound"))
+    for it, qty, unit_p in inbound_rows:
+        db.add(OrderItem(order_id=req_order.id, variant_id=it.variant_id, product_id=it.product_id, quantity=qty,
+                         picked_quantity=0, price_at_order=unit_p, item_direction="inbound_return"))
+
     create_store_notification(
         db,
-        title=f"🔄 طلب {'استبدال' if mode == 'exchange' else 'استرجاع'} للطلب #{parent.id}",
-        body=f"الزبون {parent.customer_name} أرسل طلب {'استبدال' if mode == 'exchange' else 'استرجاع'} من المتجر الإلكتروني.",
+        title=f"🔄 طلب {kind_ar} للطلب #{parent.id}",
+        body=f"الزبون {parent.customer_name} أرسل طلب {kind_ar} من المتجر الإلكتروني — الصافي: {float(net_total):.2f} د.ل.",
         category="damage_return",
         priority="warning",
         min_role_level="manager",
@@ -785,7 +1072,33 @@ def create_public_return_exchange(
     db.commit()
     db.refresh(req_order)
     broadcast_live_event_sync("new_storefront_order", {"order_id": req_order.id, "order_source": "storefront"})
-    return {"order_id": req_order.id, "status": "pending", "message": "تم استلام طلبك بنجاح وسيتواصل معك فريق المتجر."}
+
+    req_order = (
+        db.query(Order)
+        .options(
+            joinedload(Order.items).joinedload(OrderItem.product),
+            joinedload(Order.items).joinedload(OrderItem.variant).joinedload(ProductVariant.color),
+            joinedload(Order.items).joinedload(OrderItem.variant).joinedload(ProductVariant.size),
+        )
+        .filter(Order.id == req_order.id)
+        .first()
+    )
+    return {
+        "order_id": req_order.id,
+        "tracking_token": sign_order_token(req_order.id),
+        "order_kind": order_kind,
+        "parent_order_id": parent.id,
+        "status": "pending",
+        "stage": 1,
+        "label": f"طلب {kind_ar} قيد المراجعة",
+        "delivery_fee": float(delivery_fee),
+        "returned_subtotal": float(inbound_sum),
+        "exchange_subtotal": float(outbound_sum),
+        "total_price": float(net_total),
+        "items": [_order_item_summary(it) for it in req_order.items],
+        "created_at": req_order.created_at.isoformat() if req_order.created_at else None,
+        "message": "تم استلام طلبك بنجاح وسيتواصل معك فريق المتجر.",
+    }
 
 
 # =============================================================================

@@ -39,6 +39,7 @@ class ProductDashboardItem(BaseModel):
     total_reserved: int
     total_sold: int
     color_images: List[Optional[str]] # مصفوفة تحتوي على صور الألوان فقط
+    show_in_store: bool = True  # ظهور المنتج في المتجر الإلكتروني
 
     class Config:
         from_attributes = True
