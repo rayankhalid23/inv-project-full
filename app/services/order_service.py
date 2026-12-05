@@ -615,14 +615,8 @@ def assign_delivery_logic(db: Session, order_id: int, delivery_data: DeliveryAss
     return assign_internal_delivery_logic(db=db, order_id=order_id, delivery_data=delivery_data, user_id=user_id)
 
 
-def create_darb_shipment_for_order_logic(db: Session, order_id: int, shipment_data: DarbShipmentCreateRequest, user_id: int):
-    """
-    إنشاء شحنة جديدة لطلب موجود وإرسالها لشركة درب السبيل وتحديث بوليصة الشحن
-    """
-    order = db.get(Order, order_id)
-    if not order:
-        raise HTTPException(status_code=404, detail="الطلب غير موجود")
-
+def _build_darb_shipment_payload(order: Order, shipment_data: DarbShipmentCreateRequest) -> dict:
+    """بناء بيانات شحنة درب السبيل من الطلب (مشتركة بين الإرسال المباشر والتحويل من توصيل خاص)."""
     phones = order.customer_phones
     if isinstance(phones, str):
         try:
@@ -650,7 +644,7 @@ def create_darb_shipment_for_order_logic(db: Session, order_id: int, shipment_da
     raw_notes = shipment_data.notes or order.notes or ""
     combined_notes = f"{gender_text} | {raw_notes}".strip(" |") if gender_text else raw_notes
 
-    payload = {
+    return {
         "service": shipment_data.service,
         "customer_phone": phone_to_use,
         "customer_name": order.customer_name,
@@ -665,7 +659,82 @@ def create_darb_shipment_for_order_logic(db: Session, order_id: int, shipment_da
         "total_amount": float(order.total_price)
     }
 
-    shipment_res = darb_assabil_service.create_local_shipment(payload)
+
+def switch_private_delivery_to_darb_logic(db: Session, order_id: int, shipment_data: DarbShipmentCreateRequest, user_id: int):
+    """
+    تحويل طلب مسند لسائق توصيل خاص إلى شركة درب السبيل، بشرط أن السائق لم يستلمه من المخزن.
+    لا يتغير أي شيء في الطلب إلا إذا قبلت درب السبيل الشحنة.
+    """
+    from app.services.delivery_service import ensure_private_delivery_not_picked_up
+
+    order = db.query(Order).filter(Order.id == order_id, Order.deleted_at.is_(None)).with_for_update().first()
+    if not order:
+        raise HTTPException(status_code=404, detail="الطلب غير موجود")
+    ensure_private_delivery_not_picked_up(order)
+
+    shipment_res = darb_assabil_service.create_local_shipment(_build_darb_shipment_payload(order, shipment_data))
+    if not shipment_res.get("success"):
+        db.rollback()
+        err = shipment_res.get("error") or "فشل في إرسال الشحنة لشركة درب السبيل"
+        raise HTTPException(status_code=502, detail=f"لم يتم التحويل، الطلب ما زال مع السائق: {err}")
+
+    old_driver_id = order.delivery_employee_id
+    old_info = order.delivery_info
+
+    order.delivery_employee_id = None
+    order.delivery_status = None
+    order.delivery_picked_up_at = None
+    order.shipping_provider = "darb_assabil"
+    order.tracking_number = shipment_res.get("tracking_number")
+    order.shipment_id = shipment_res.get("shipment_id")
+    if shipment_data.delivery_gender:
+        order.delivery_gender = normalize_delivery_gender(shipment_data.delivery_gender)
+    gender_desc = f" ({shipment_data.delivery_gender})" if shipment_data.delivery_gender else ""
+    order.delivery_info = (
+        f"درب السبيل{gender_desc} (تتبع: {order.tracking_number})" if order.tracking_number else f"شركة درب السبيل{gender_desc}"
+    )
+    order.status = "shipped"
+
+    create_order_action_log(
+        db=db,
+        order_id=order.id,
+        user_id=user_id,
+        action_type="switched_to_darb",
+        details={
+            "old_driver_id": old_driver_id,
+            "old_delivery_info": old_info,
+            "tracking_number": order.tracking_number,
+            "shipment_id": order.shipment_id,
+            "city": shipment_data.city,
+            "area": shipment_data.area,
+        },
+    )
+    try:
+        db.commit()
+        db.refresh(order)
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"تم إنشاء الشحنة لكن فشل حفظ الطلب: {str(e)}")
+
+    return {
+        "status": "success",
+        "message": f"تم تحويل الطلب لدرب السبيل برقم تتبع: {order.tracking_number}" if order.tracking_number else "تم تحويل الطلب لدرب السبيل",
+        "tracking_number": order.tracking_number,
+        "shipment_id": order.shipment_id,
+        "order_id": order.id,
+        "delivery_info": order.delivery_info,
+    }
+
+
+def create_darb_shipment_for_order_logic(db: Session, order_id: int, shipment_data: DarbShipmentCreateRequest, user_id: int):
+    """
+    إنشاء شحنة جديدة لطلب موجود وإرسالها لشركة درب السبيل وتحديث بوليصة الشحن
+    """
+    order = db.get(Order, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="الطلب غير موجود")
+
+    shipment_res = darb_assabil_service.create_local_shipment(_build_darb_shipment_payload(order, shipment_data))
     if shipment_res.get("success"):
         order.shipping_provider = "darb_assabil"
         order.tracking_number = shipment_res.get("tracking_number")

@@ -51,6 +51,10 @@ class DeliveryAssignRequest(BaseModel):
     delivery_employee_id: Optional[int] = None
 
 
+class DriverReassignRequest(BaseModel):
+    delivery_employee_id: int
+
+
 class DeliveryPickupRequest(BaseModel):
     note: Optional[str] = None
 

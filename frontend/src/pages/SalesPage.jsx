@@ -19,6 +19,7 @@ import { saveOfflineAction } from '../utils/idbStorage';
 import { isNetworkError } from '../utils/netErrors';
 import ProductPicker from '../components/products/ProductPicker';
 import DestinationPicker from '../components/sales/DestinationPicker';
+import { DriverPickList, DarbShipmentForm } from '../components/sales/DeliveryAssignParts';
 import SalesReturnExchangeModal from '../components/sales/SalesReturnExchangeModal';
 import DeliveredOrderSummary from '../components/sales/DeliveredOrderSummary';
 import { useAuth } from '../context/AuthContext';
@@ -197,10 +198,13 @@ export default function SalesPage() {
   const [localDriverName, setLocalDriverName]             = useState('');
   const [deliveryDrivers, setDeliveryDrivers]             = useState([]);
   const [selectedDriverEmployeeId, setSelectedDriverEmployeeId] = useState('');
+  // تعديل إسناد التوصيل الخاص قبل الاستلام: 'change' | 'darb' | null
+  const [deliveryEditPanel, setDeliveryEditPanel]         = useState(null);
+  const [reassignDriverId, setReassignDriverId]           = useState('');
+  const [isEditingDelivery, setIsEditingDelivery]         = useState(false);
   const [isReturnExchangeOpen, setIsReturnExchangeOpen]   = useState(false);
   const [returnExchangeOrder, setReturnExchangeOrder]     = useState(null);
   const [showReturnedItemsInDetail, setShowReturnedItemsInDetail] = useState(false);
-  const [showCustomerDetailsInDetail, setShowCustomerDetailsInDetail] = useState(false);
   const [isDarbModalOpen, setIsDarbModalOpen]             = useState(false);
   const [isSendingDarb, setIsSendingDarb]                 = useState(false);
 
@@ -706,6 +710,8 @@ const handleScanProduct = async (barcodeValue) => {
   // ========= فتح تفاصيل طلب =========
   const handleOpenDetail = async (order) => {
     setSelectedOrder(order);
+    setDeliveryEditPanel(null);
+    setReassignDriverId('');
     setDeliveryType('');
     setCarrierName('');
     setIsDetailOpen(true);
@@ -1338,6 +1344,85 @@ const updateEditVariantQty = (variantId, qty) => {
     }
   };
 
+  // ========= تعديل إسناد التوصيل الخاص (قبل استلام السائق من المخزن) — أونلاين فقط =========
+  const refreshOrderAfterDeliveryEdit = async (orderId) => {
+    try {
+      const fresh = await orderApi.getOrderDetails(orderId);
+      setSelectedOrder(fresh);
+      setOrders(prev => prev.map(o => o.id === orderId ? {
+        ...o,
+        status: fresh.status,
+        delivery_man_name: fresh.delivery_man_name,
+        shipping_provider: fresh.shipping_provider,
+        tracking_number: fresh.tracking_number,
+        delivery_status: fresh.delivery_status,
+      } : o));
+    } catch {
+      // التحديث تم في الخادم؛ فشل إعادة الجلب لا يلغي العملية
+    }
+    orderApi.getDeliveryDrivers().then(setDeliveryDrivers).catch(() => {});
+    fetchOrderCounts();
+  };
+
+  const toggleDeliveryEditPanel = (panel) => {
+    setReassignDriverId('');
+    const next = deliveryEditPanel === panel ? null : panel;
+    if (next === 'darb' && selectedOrder) syncDarbDestinationFromOrder(selectedOrder);
+    setDeliveryEditPanel(next);
+  };
+
+  const handleReassignDriver = async () => {
+    if (!selectedOrder || !reassignDriverId) return;
+    if (!navigator.onLine) {
+      showToast('تغيير السائق يحتاج اتصال بالإنترنت 📡', 'error');
+      return;
+    }
+    setIsEditingDelivery(true);
+    try {
+      await orderApi.reassignDriver(selectedOrder.id, reassignDriverId);
+      const d = deliveryDrivers.find(x => String(x.id) === String(reassignDriverId));
+      showToast(`تم تغيير السائق إلى ${d?.name || 'السائق الجديد'}`, 'success');
+      setDeliveryEditPanel(null);
+      setReassignDriverId('');
+      await refreshOrderAfterDeliveryEdit(selectedOrder.id);
+    } catch (err) {
+      showToast(typeof err === 'string' ? err : 'تعذّر تغيير السائق', 'error');
+      // ربما استلم السائق الطلبية في هذه الأثناء — نحدّث الحالة ليختفي الزر
+      refreshOrderAfterDeliveryEdit(selectedOrder.id);
+    } finally {
+      setIsEditingDelivery(false);
+    }
+  };
+
+  const handleSwitchToDarb = async () => {
+    if (!selectedOrder) return;
+    if (!navigator.onLine) {
+      showToast('التحويل لدرب السبيل يحتاج اتصال بالإنترنت 📡', 'error');
+      return;
+    }
+    const shipmentData = {
+      service: selectedDarbService || '67f19a776dabff22987169e9',
+      city: selectedDarbCity || 'طرابلس',
+      area: selectedDarbArea || 'وسط المدينة',
+      address: darbDetailedAddress.trim() || selectedOrder.address,
+      paymentBy: selectedDarbPaymentBy || 'receiver',
+      delivery_gender: deliveryGender || 'رجالي',
+      notes: selectedOrder.notes,
+    };
+    setIsEditingDelivery(true);
+    try {
+      const res = await orderApi.switchToDarb(selectedOrder.id, shipmentData);
+      showToast(res.message || 'تم تحويل الطلب لدرب السبيل', 'success', 6000);
+      setDeliveryEditPanel(null);
+      await refreshOrderAfterDeliveryEdit(selectedOrder.id);
+    } catch (err) {
+      showToast(typeof err === 'string' ? err : 'تعذّر تحويل الطلب لدرب السبيل', 'error', 7000);
+      refreshOrderAfterDeliveryEdit(selectedOrder.id);
+    } finally {
+      setIsEditingDelivery(false);
+    }
+  };
+
 
 
   // ========= تحميل الفاتورة =========
@@ -1900,7 +1985,7 @@ const updateEditVariantQty = (variantId, qty) => {
                 return (
               <div
                 key={order.id}
-                onClick={() => { setShowReturnedItemsInDetail(false); setShowCustomerDetailsInDetail(false); handleOpenDetail(order); }}
+                onClick={() => { setShowReturnedItemsInDetail(false); handleOpenDetail(order); }}
                 className={`${kindBorder} border rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-sm hover:shadow-md hover:border-slate-300 transition-all cursor-pointer active:scale-[0.998]`}
               >
                 <div className="flex items-start gap-3">
@@ -2365,31 +2450,22 @@ const updateEditVariantQty = (variantId, qty) => {
             ) : (
               <div className="p-5 overflow-y-auto flex-1 space-y-5 text-right">
 
-                {/* بيانات العميل والشحن (مخفية افتراضياً مع إمكانية الإظهار ليرى موظف المخزن المنتجات مباشرة) */}
-                <div className="bg-slate-50 rounded-xl border border-slate-200 overflow-hidden">
-                  <div
-                    onClick={() => setShowCustomerDetailsInDetail(v => !v)}
-                    className="p-3 flex items-center justify-between cursor-pointer hover:bg-slate-100/70 transition-colors"
-                  >
+                {/* بيانات العميل والشحن — ظاهرة دائماً */}
+                <div className="bg-slate-50 rounded-xl border border-slate-200 overflow-hidden" data-testid="order-customer-details">
+                  <div className="p-3 flex items-center justify-between">
                     <div className="flex items-center gap-2 min-w-0">
                       <User className="h-4 w-4 text-[#800000] shrink-0" />
-                      <span className="text-xs font-bold text-slate-900 truncate">
-                        بيانات العميل والشحن — {selectedOrder.customer_name}
-                      </span>
+                      <span className="text-xs font-bold text-slate-900 truncate">بيانات العميل والشحن</span>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={(e) => { e.stopPropagation(); handleOpenEdit(); }}
-                        className="text-[11px] font-bold text-[#800000] hover:underline flex items-center gap-0.5"
-                      >
-                        <Pencil className="h-3 w-3" /> تعديل
-                      </button>
-                      {showCustomerDetailsInDetail ? <ChevronUp className="h-4 w-4 text-slate-400" /> : <ChevronDown className="h-4 w-4 text-slate-400" />}
-                    </div>
+                    <button
+                      type="button"
+                      onClick={handleOpenEdit}
+                      className="text-[11px] font-bold text-[#800000] hover:underline flex items-center gap-0.5 shrink-0"
+                    >
+                      <Pencil className="h-3 w-3" /> تعديل
+                    </button>
                   </div>
 
-                  {showCustomerDetailsInDetail && (
                     <div className="px-4 pb-4 pt-2 border-t border-slate-200/70 space-y-2.5">
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-600">
                         {/* اسم العميل */}
@@ -2489,7 +2565,6 @@ const updateEditVariantQty = (variantId, qty) => {
                         {selectedOrder.delivery_man_name && <span>🚚 التوصيل: <strong>{selectedOrder.delivery_man_name}</strong></span>}
                       </div>
                     </div>
-                  )}
                 </div>
 
                 {/* ملاحظات الطلب — منفصلة عن بيانات العميل وتظهر مباشرة في تفاصيل الطلب */}
@@ -2668,179 +2743,183 @@ const updateEditVariantQty = (variantId, qty) => {
 
 
 
-                {/* قسم إسناد الشحن والتوصيل الفوري عند اكتمال التجهيز */}
+                {/* إسناد التوصيل — كرت مضغوط عند اكتمال التجهيز */}
                 {(selectedOrder.status === 'تم التجهيز' || selectedOrder.status === 'prepared') && (
-                  <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-2xl space-y-3.5 animate-fadeIn">
+                  <div data-testid="delivery-assign-card" className="bg-white border border-slate-200 rounded-2xl p-3 space-y-2.5">
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
-                        <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-                        اكتمل تجهيز كافة الأصناف! اختر طريقة إسناد التوصيل:
+                      <span className="text-[13px] font-bold text-slate-800 flex items-center gap-1.5">
+                        <Truck className="h-4 w-4 text-[#800000]" />
+                        إسناد التوصيل
                       </span>
-                      <span className="text-[10px] bg-emerald-100 text-emerald-800 font-bold px-2 py-0.5 rounded-full border border-emerald-200">
-                        جاهز للإسناد
-                      </span>
+                      <span className="text-[10px] bg-emerald-50 text-emerald-700 font-bold px-2 py-0.5 rounded-full">جاهز</span>
                     </div>
 
-                    {/* تبديل طريقة الإسناد بين درب السبيل وتوصيل خاص */}
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => { syncDarbDestinationFromOrder(selectedOrder); setDeliveryAssignMethod('darb_assabil'); }}
-                        className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-xs font-bold transition-all ${
-                          deliveryAssignMethod === 'darb_assabil'
-                            ? 'bg-white border-amber-400 text-amber-800 shadow-sm ring-2 ring-amber-400/20'
-                            : 'bg-emerald-100/40 border-emerald-200 text-slate-700 hover:bg-white'
-                        }`}
-                      >
-                        <span className={`w-2.5 h-2.5 rounded-full border-2 ${deliveryAssignMethod === 'darb_assabil' ? 'border-amber-500 bg-amber-500' : 'border-slate-400'}`} />
-                        <span className="flex items-center gap-1">
-                          <span>شركة درب السبيل</span>
-                          <Zap className="h-3 w-3 text-amber-500" />
-                        </span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setDeliveryAssignMethod('local')}
-                        className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-xs font-bold transition-all ${
-                          deliveryAssignMethod === 'local'
-                            ? 'bg-white border-[#800000] text-[#800000] shadow-sm ring-2 ring-[#800000]/10'
-                            : 'bg-emerald-100/40 border-emerald-200 text-slate-700 hover:bg-white'
-                        }`}
-                      >
-                        <span className={`w-2.5 h-2.5 rounded-full border-2 ${deliveryAssignMethod === 'local' ? 'border-[#800000] bg-[#800000]' : 'border-slate-400'}`} />
-                        <span>توصيل خاص / محلي</span>
-                      </button>
-                    </div>
-
-                    {/* محتوى خيار درب السبيل */}
-                    {deliveryAssignMethod === 'darb_assabil' && (
-                      <div className="bg-white border border-amber-200 rounded-xl p-3 space-y-3 text-xs">
-                        <p className="text-[10.5px] text-amber-800 bg-amber-50 rounded-lg px-2 py-1.5 font-bold" data-testid="darb-sent-fields-note">
-                          يُرسل لدرب السبيل حقولها فقط: الاسم، الهاتف، المدينة، المنطقة، العنوان، المنتجات، نوع التوصيل والملاحظات — بدون موقع الخريطة.
-                        </p>
-                        <div className="flex items-start justify-between gap-2 text-slate-700 text-[11px]">
-                          <span className="font-medium text-slate-500 shrink-0">عنوان التوصيل المسجل:</span>
-                          <span className="font-bold text-slate-800 text-left">{selectedOrder.address || '—'}</span>
-                        </div>
-
-                        {/* منطقة درب السبيل المعتمدة للطلب — مستخرجة من عنوان الطلب وقابلة للتعديل */}
-                        <div className="border-t border-slate-100 pt-2">
-                          <DestinationPicker
-                            citiesAreas={darbCitiesAreas}
-                            city={selectedDarbCity}
-                            area={selectedDarbArea}
-                            onChange={handleDarbDestinationChange}
-                            loading={loadingDarbData}
-                            accent="amber"
-                            label="منطقة الشحن لدى درب السبيل"
-                          />
-                        </div>
-
-                        {/* تأكيد نوع التوصيل قبل الإرسال لدرب السبيل */}
-                        <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-2 text-[11px]">
-                          <span className="font-bold text-slate-600">نوع المندوب / التوصيل:</span>
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => setDeliveryGender('رجالي')}
-                              className={`px-2.5 py-1 rounded-lg font-bold transition-all ${
-                                deliveryGender === 'رجالي'
-                                  ? 'bg-blue-50 text-blue-800 border border-blue-200 shadow-xs'
-                                  : 'bg-slate-50 text-slate-500 hover:bg-slate-100'
-                              }`}
-                            >
-                              👨 رجالي
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setDeliveryGender('نسائي')}
-                              className={`px-2.5 py-1 rounded-lg font-bold transition-all ${
-                                deliveryGender === 'نسائي'
-                                  ? 'bg-rose-50 text-rose-800 border border-rose-200 shadow-xs'
-                                  : 'bg-slate-50 text-slate-500 hover:bg-slate-100'
-                              }`}
-                            >
-                              👩 نسائي
-                            </button>
-                          </div>
-                        </div>
-
+                    <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-xl" role="tablist">
+                      {[
+                        { key: 'local', label: 'توصيل خاص' },
+                        { key: 'darb_assabil', label: 'درب السبيل' },
+                      ].map(opt => (
                         <button
+                          key={opt.key}
                           type="button"
-                          onClick={handleSendSelectedOrderToDarbDirectly}
-                          disabled={isSendingDarb}
-                          className="w-full bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white font-bold py-2.5 rounded-xl flex items-center justify-center gap-2 shadow-md transition-all active:scale-95"
+                          role="tab"
+                          aria-selected={deliveryAssignMethod === opt.key}
+                          onClick={() => {
+                            if (opt.key === 'darb_assabil') syncDarbDestinationFromOrder(selectedOrder);
+                            setDeliveryAssignMethod(opt.key);
+                          }}
+                          className={`py-1.5 rounded-lg text-xs transition-colors ${
+                            deliveryAssignMethod === opt.key
+                              ? 'bg-white text-slate-900 font-bold shadow-sm'
+                              : 'text-slate-500 hover:text-slate-700'
+                          }`}
                         >
-                          {isSendingDarb
-                            ? <><Loader2 className="h-4 w-4 animate-spin" /><span>جاري الإرسال...</span></>
-                            : <><Zap className="h-4 w-4" /><span>إرسال الشحنة لشركة درب السبيل 🚀</span></>
-                          }
+                          {opt.label}
                         </button>
-                      </div>
-                    )}
+                      ))}
+                    </div>
 
-                    {/* محتوى خيار التوصيل الخاص / المحلي — يعتمد حصراً على قائمة موظفي التوصيل المسجلين */}
-                    {deliveryAssignMethod === 'local' && (
-                      <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2.5 text-xs">
-                        <div className="rounded-lg bg-slate-50 border border-slate-200 p-2 space-y-1 text-[11px] text-slate-700" data-testid="local-delivery-customer-card">
-                          <span className="font-bold text-slate-500 block">يظهر لموظف التوصيل:</span>
-                          <div className="font-bold">{selectedOrder.customer_name} — <span dir="ltr">{(selectedOrder.customer_phones || []).join(' / ')}</span></div>
-                          <div>{selectedOrder.address || '—'}</div>
-                          {selectedOrder.delivery_gender && <div>نوع التوصيل: <b>{selectedOrder.delivery_gender}</b></div>}
-                          {selectedOrder.notes && <div>ملاحظة: {selectedOrder.notes}</div>}
-                          {selectedOrder.customer_latitude && selectedOrder.customer_longitude ? (
-                            <a
-                              href={`https://www.google.com/maps?q=${selectedOrder.customer_latitude},${selectedOrder.customer_longitude}`}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 font-bold text-sky-700 hover:underline"
-                            >
-                              <Navigation className="h-3 w-3" /> موقع الزبون على الخريطة
-                            </a>
-                          ) : (
-                            <div className="text-slate-400">لم يرفق الزبون موقعه على الخريطة</div>
-                          )}
-                        </div>
-                        <div className="space-y-1">
-                          <label className="font-bold text-slate-700 block">
-                            اختيار موظف التوصيل <span className="text-red-500">*</span>
-                          </label>
-                          <select
-                            value={selectedDriverEmployeeId}
-                            onChange={e => {
-                              setSelectedDriverEmployeeId(e.target.value);
-                              const d = deliveryDrivers.find(x => String(x.id) === e.target.value);
-                              setLocalDriverName(d ? d.name : '');
-                            }}
-                            className="w-full p-2.5 border border-slate-300 bg-slate-50 focus:bg-white rounded-xl text-xs focus:outline-none focus:border-[#800000] font-bold text-slate-800"
-                          >
-                            <option value="">— اختر موظف التوصيل —</option>
-                            {deliveryDrivers.map(drv => (
-                              <option key={drv.id} value={drv.id}>
-                                {drv.name} ({drv.phone}) — {drv.active_orders_count} طلبية نشطة
-                              </option>
-                            ))}
-                          </select>
-                          {deliveryDrivers.length === 0 && (
-                            <p className="text-[11px] text-amber-700 font-bold pt-1">
-                              لا يوجد موظفو توصيل مسجلون بعد — أضف موظفاً برتبة «موظف توصيل» من صفحة الموظفين.
-                            </p>
-                          )}
-                        </div>
+                    {deliveryAssignMethod === 'local' ? (
+                      <>
+                        <DriverPickList
+                          drivers={deliveryDrivers}
+                          selectedId={selectedDriverEmployeeId}
+                          onSelect={d => { setSelectedDriverEmployeeId(String(d.id)); setLocalDriverName(d.name); }}
+                        />
                         <button
                           type="button"
                           onClick={handleAssignLocalDelivery}
                           disabled={isAssigning || !selectedDriverEmployeeId}
-                          className="w-full bg-[#800000] hover:bg-[#660000] text-white font-bold py-2.5 rounded-xl transition-all flex items-center justify-center gap-2 shadow-md active:scale-95 disabled:opacity-50"
+                          className="w-full bg-[#800000] hover:bg-[#660000] text-white text-xs font-bold py-2 rounded-lg flex items-center justify-center gap-1.5 transition-colors disabled:opacity-45"
                         >
-                          {isAssigning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Truck className="h-4 w-4" />}
-                          <span>حفظ وإسناد للتوصيل</span>
+                          {isAssigning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Truck className="h-3.5 w-3.5" />}
+                          <span>{localDriverName && selectedDriverEmployeeId ? `إسناد لـ ${localDriverName}` : 'إسناد'}</span>
                         </button>
-                      </div>
+                      </>
+                    ) : (
+                      <DarbShipmentForm
+                        citiesAreas={darbCitiesAreas}
+                        city={selectedDarbCity}
+                        area={selectedDarbArea}
+                        onDestinationChange={handleDarbDestinationChange}
+                        loading={loadingDarbData}
+                        gender={deliveryGender}
+                        onGenderChange={setDeliveryGender}
+                        onSubmit={handleSendSelectedOrderToDarbDirectly}
+                        submitting={isSendingDarb}
+                      />
                     )}
                   </div>
                 )}
+
+                {/* التوصيل الخاص بعد الإسناد — تغيير السائق أو التحويل لدرب السبيل قبل الاستلام من المخزن */}
+                {(() => {
+                  const isShipped = selectedOrder.status === 'تم اسناده للتوصيل' || selectedOrder.status === 'shipped';
+                  const isPrivate = selectedOrder.shipping_provider !== 'darb_assabil' && !!selectedOrder.delivery_employee_id;
+                  if (!isShipped || !isPrivate) return null;
+                  const canEdit = selectedOrder.delivery_status === 'assigned';
+                  const driverName = selectedOrder.delivery_employee_name
+                    || deliveryDrivers.find(d => String(d.id) === String(selectedOrder.delivery_employee_id))?.name
+                    || selectedOrder.delivery_man_name || 'سائق';
+                  const statusLabel = {
+                    assigned: 'بانتظار الاستلام',
+                    picked_up: 'استلمها السائق',
+                    on_hold: 'قيد الانتظار',
+                  }[selectedOrder.delivery_status] || 'مسندة';
+                  const smallBtn = (active) => `px-2.5 py-1 rounded-lg border text-[11px] transition-colors ${
+                    active ? 'border-slate-400 bg-slate-100 text-slate-800' : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                  } disabled:opacity-50`;
+
+                  return (
+                    <div data-testid="private-delivery-card" className="bg-white border border-slate-200 rounded-2xl p-3 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[13px] font-bold text-slate-800 flex items-center gap-1.5">
+                          <Truck className="h-4 w-4 text-[#800000]" />
+                          التوصيل
+                        </span>
+                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                          canEdit ? 'bg-sky-50 text-sky-700' : 'bg-amber-50 text-amber-700'
+                        }`}>
+                          {statusLabel}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2 p-2 border border-slate-200 rounded-xl">
+                        <span className="h-7 w-7 shrink-0 rounded-full bg-slate-100 text-slate-500 text-[10px] flex items-center justify-center">
+                          {driverName.trim().split(/\s+/).slice(0, 2).map(w => w[0]).join(' ')}
+                        </span>
+                        <div className="flex-1 min-w-0 leading-tight">
+                          <div className="text-xs text-slate-800 truncate">{driverName}</div>
+                          <div className="text-[10px] text-slate-400">توصيل خاص</div>
+                        </div>
+                        {canEdit && (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              data-testid="btn-change-driver"
+                              disabled={isEditingDelivery}
+                              onClick={() => toggleDeliveryEditPanel('change')}
+                              className={smallBtn(deliveryEditPanel === 'change')}
+                            >
+                              {deliveryEditPanel === 'change' ? 'إلغاء' : 'تغيير'}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="btn-switch-darb"
+                              disabled={isEditingDelivery}
+                              onClick={() => toggleDeliveryEditPanel('darb')}
+                              className={smallBtn(deliveryEditPanel === 'darb')}
+                            >
+                              {deliveryEditPanel === 'darb' ? 'إلغاء' : 'درب السبيل'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {!canEdit && (
+                        <p className="text-[11px] text-amber-700 bg-amber-50 rounded-lg px-2 py-1.5">
+                          لا يمكن تغيير السائق بعد استلام الطلبية من المخزن
+                        </p>
+                      )}
+
+                      {canEdit && deliveryEditPanel === 'change' && (
+                        <div className="space-y-2">
+                          <DriverPickList
+                            drivers={deliveryDrivers}
+                            excludeId={selectedOrder.delivery_employee_id}
+                            selectedId={reassignDriverId}
+                            onSelect={d => setReassignDriverId(String(d.id))}
+                          />
+                          <button
+                            type="button"
+                            onClick={handleReassignDriver}
+                            disabled={isEditingDelivery || !reassignDriverId}
+                            className="w-full bg-[#800000] hover:bg-[#660000] text-white text-xs font-bold py-2 rounded-lg flex items-center justify-center gap-1.5 transition-colors disabled:opacity-45"
+                          >
+                            {isEditingDelivery && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                            <span>تأكيد التغيير</span>
+                          </button>
+                        </div>
+                      )}
+
+                      {canEdit && deliveryEditPanel === 'darb' && (
+                        <DarbShipmentForm
+                          citiesAreas={darbCitiesAreas}
+                          city={selectedDarbCity}
+                          area={selectedDarbArea}
+                          onDestinationChange={handleDarbDestinationChange}
+                          loading={loadingDarbData}
+                          gender={deliveryGender}
+                          onGenderChange={setDeliveryGender}
+                          onSubmit={handleSwitchToDarb}
+                          submitting={isEditingDelivery}
+                          submitLabel="تحويل لدرب السبيل"
+                          footnote="يُلغى إسناد السائق الحالي وتختفي الطلبية من قائمته. لو رفضت درب السبيل الشحنة يبقى الطلب مع السائق."
+                        />
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* إجمالي قيمة الطلب (يُخفى في حالة تم التوصيل لأنه يظهر بدقة داخل DeliveredOrderSummary) */}
                 {selectedOrder.total_price != null && selectedOrder.status !== 'تم التوصيل' && selectedOrder.status !== 'delivered' && (

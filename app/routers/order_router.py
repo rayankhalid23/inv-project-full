@@ -17,9 +17,10 @@ from app.schemas.order_schema import (
     OrderCreate, OrderUpdate, OrderResponse, 
     OrderFullDetailResponse, DeliveryAssignRequest, QRScanRequest, QuickSaleRequest,
     DeliveryPickupRequest, DeliveryHoldRequest, DeliveryCompleteRequest,
-    SalesReturnExchangeCreate, CashCustodySettleRequest,
+    SalesReturnExchangeCreate, CashCustodySettleRequest, DriverReassignRequest,
 )
 from app.services.delivery_service import (
+    reassign_driver_logic,
     get_delivery_drivers_logic,
     get_driver_orders_logic,
     driver_confirm_pickup_logic,
@@ -50,7 +51,8 @@ from app.services.order_service import (
     OrderInvoiceService,
     get_products_with_variants_logic,
     get_top_and_bottom_inventory_report_logic,
-    create_darb_shipment_for_order_logic
+    create_darb_shipment_for_order_logic,
+    switch_private_delivery_to_darb_logic,
 )
 from app.services.darb_assabil_service import darb_assabil_service
 from app.schemas.order_schema import DarbShipmentCreateRequest
@@ -275,6 +277,34 @@ def assign_delivery(
     order = assign_delivery_logic(db=db, order_id=order_id, delivery_data=delivery_data, user_id=current_user.id)
     background_tasks.add_task(broadcast_inventory_update, SessionLocal, manager)
     return order
+
+
+@router.post("/{order_id}/reassign-driver", response_model=OrderResponse)
+def reassign_driver(
+    order_id: int,
+    payload: DriverReassignRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user=Depends(RoleChecker([1, 2, 3])),
+):
+    """تغيير سائق التوصيل الخاص قبل استلامه للطلبية من المخزن"""
+    order = reassign_driver_logic(db=db, order_id=order_id, new_driver_id=payload.delivery_employee_id, user_id=current_user.id)
+    background_tasks.add_task(broadcast_inventory_update, SessionLocal, manager)
+    return order
+
+
+@router.post("/{order_id}/switch-to-darb")
+def switch_to_darb(
+    order_id: int,
+    shipment_data: DarbShipmentCreateRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user=Depends(RoleChecker([1, 2, 3])),
+):
+    """تحويل طلب توصيل خاص (لم يستلمه السائق بعد) إلى شركة درب السبيل"""
+    res = switch_private_delivery_to_darb_logic(db=db, order_id=order_id, shipment_data=shipment_data, user_id=current_user.id)
+    background_tasks.add_task(broadcast_inventory_update, SessionLocal, manager)
+    return res
 
 
 # ==================== مسارات نظام موظف التوصيل ==================== #

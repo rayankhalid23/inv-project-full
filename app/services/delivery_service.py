@@ -264,6 +264,66 @@ def assign_internal_delivery_logic(
     return db_order
 
 
+def ensure_private_delivery_not_picked_up(order: Order) -> None:
+    """
+    شرط تعديل إسناد التوصيل الخاص: الطلب مسند لموظف توصيل داخلي (ليس شركة شحن)
+    والسائق لم يستلم الطلبية من المخزن بعد (delivery_status == 'assigned').
+    """
+    if order.status in ("delivered", "cancelled") or order.delivery_status in FINAL_DELIVERY_STATUSES:
+        raise HTTPException(status_code=400, detail="لا يمكن تعديل التوصيل لطلب مكتمل أو ملغي")
+    if (order.shipping_provider or "custom") != "custom" or not order.delivery_employee_id:
+        raise HTTPException(status_code=400, detail="تعديل الإسناد متاح فقط لطلبات التوصيل الخاص المسندة لموظف توصيل")
+    if order.delivery_status != "assigned":
+        raise HTTPException(status_code=400, detail="لا يمكن تعديل الإسناد بعد استلام السائق للطلبية من المخزن")
+
+
+def reassign_driver_logic(db: Session, order_id: int, new_driver_id: int, user_id: int) -> Order:
+    """تغيير سائق التوصيل الخاص لطلب لم يُستلم بعد من المخزن."""
+    db_order = db.query(Order).filter(Order.id == order_id, Order.deleted_at.is_(None)).with_for_update().first()
+    if not db_order:
+        raise HTTPException(status_code=404, detail="الطلب غير موجود")
+    ensure_private_delivery_not_picked_up(db_order)
+
+    if int(new_driver_id) == int(db_order.delivery_employee_id):
+        raise HTTPException(status_code=400, detail="السائق المختار هو نفس السائق الحالي")
+
+    new_driver = (
+        db.query(User)
+        .filter(User.id == new_driver_id, User.role_id == 4, User.deleted_at.is_(None), User.is_active == True)
+        .first()
+    )
+    if not new_driver:
+        raise HTTPException(status_code=404, detail="موظف التوصيل المختار غير موجود أو غير نشط")
+
+    old_driver = db.query(User).filter(User.id == db_order.delivery_employee_id).first()
+    old_info = db_order.delivery_info
+
+    db_order.delivery_employee_id = new_driver.id
+    db_order.delivery_info = f"{new_driver.name} - توصيل خاص"
+    db_order.delivery_status = "assigned"
+
+    create_order_action_log(
+        db=db,
+        order_id=order_id,
+        user_id=user_id,
+        action_type="driver_reassigned",
+        details={
+            "old_driver_id": old_driver.id if old_driver else None,
+            "old_driver_name": old_driver.name if old_driver else old_info,
+            "new_driver_id": new_driver.id,
+            "new_driver_name": new_driver.name,
+        },
+    )
+
+    try:
+        db.commit()
+        db.refresh(db_order)
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"فشل تحديث قاعدة البيانات: {str(e)}")
+    return db_order
+
+
 def get_driver_orders_logic(
     db: Session,
     current_user: User,

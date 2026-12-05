@@ -338,6 +338,37 @@ export const orderApi = {
         }
     },
 
+    /**
+     * تغيير سائق التوصيل الخاص (فقط قبل استلامه للطلبية من المخزن)
+     * يتوافق مع: POST /orders/{order_id}/reassign-driver
+     */
+    reassignDriver: async (orderId, deliveryEmployeeId) => {
+        try {
+            const response = await api.post(`/orders/${orderId}/reassign-driver`, {
+                delivery_employee_id: Number(deliveryEmployeeId),
+            });
+            const d = response.data;
+            return { ...d, status: mapStatusToArabic(d.status) };
+        } catch (error) {
+            console.error('Error reassigning driver:', error.response?.data || error.message);
+            throw error.response?.data?.detail || 'تعذّر تغيير السائق.';
+        }
+    },
+
+    /**
+     * تحويل طلب توصيل خاص (لم يستلمه السائق بعد) إلى شركة درب السبيل
+     * يتوافق مع: POST /orders/{order_id}/switch-to-darb
+     */
+    switchToDarb: async (orderId, shipmentData) => {
+        try {
+            const response = await api.post(`/orders/${orderId}/switch-to-darb`, shipmentData);
+            return response.data;
+        } catch (error) {
+            console.error('Error switching to Darb:', error.response?.data || error.message);
+            throw error.response?.data?.detail || 'تعذّر تحويل الطلب لدرب السبيل.';
+        }
+    },
+
     // ==================== دوال نظام موظف التوصيل ==================== //
 
     getDeliveryDrivers: async () => {
