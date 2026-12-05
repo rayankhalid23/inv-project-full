@@ -36,7 +36,11 @@ from app.services.storefront_catalog import (
     verify_order_token,
     map_customer_order_status,
     compute_delivery_fee,
+    delivery_pricing_mode,
+    DeliveryDestinationError,
 )
+from app.services.customer_validation import customer_name_error, clean_customer_name
+from app.services.darb_assabil_service import darb_assabil_service, normalize_delivery_gender
 from app.models.storefront import (
     StoreProfile,
     StorefrontConfig,
@@ -612,6 +616,20 @@ def _repeated_order_response(order: Order, phones: List[str]) -> dict:
     }
 
 
+@router.get("/storefront/public/{store_identifier}/delivery-destinations")
+def get_storefront_delivery_destinations(store_identifier: str):
+    """
+    مدن ومناطق درب السبيل مع سعر التوصيل لكل منطقة، ليختار منها زبون المتجر.
+    السعر = نقل بين الفروع (حسب المدينة) + توصيل للباب (حسب المنطقة)، و+10 للتوصيل النسائي.
+    """
+    from app.services.darb_assabil_service import DARB_FEMALE_SERVICE_FEE
+    return {
+        "provider": "darb_assabil",
+        "female_fee": DARB_FEMALE_SERVICE_FEE,
+        "cities": darb_assabil_service.get_storefront_destinations(),
+    }
+
+
 @router.post("/storefront/public/{store_identifier}/orders")
 def create_public_storefront_order(
     store_identifier: str,
@@ -624,9 +642,10 @@ def create_public_storefront_order(
 
     cfg = _get_or_create_storefront_config(db, profile)
 
-    customer_name = str(payload.get("customer_name") or "").strip()
-    if len(customer_name) < 2:
-        raise HTTPException(status_code=422, detail="يرجى إدخال اسم الزبون بشكل صحيح")
+    name_error = customer_name_error(payload.get("customer_name"))
+    if name_error:
+        raise HTTPException(status_code=422, detail=name_error)
+    customer_name = clean_customer_name(payload.get("customer_name"))
 
     raw_phones = payload.get("customer_phones")
     if isinstance(raw_phones, str):
@@ -653,11 +672,25 @@ def create_public_storefront_order(
     is_pickup = fulfillment == "pickup"
     city = str(payload.get("customer_city") or payload.get("city") or "").strip()[:100]
     area = str(payload.get("customer_area") or payload.get("area") or "").strip()[:255]
+    delivery_gender = normalize_delivery_gender(payload.get("delivery_gender"))
+    theme_for_fee = cfg.theme_json if isinstance(cfg.theme_json, dict) else {}
+    if "storeName" in theme_for_fee:
+        # تصميم قديم بالصيغة المسطحة: الواجهة تتجاهله وتستخدم القيم الافتراضية، فنفعل مثلها
+        theme_for_fee = {}
     if is_pickup:
         full_address = "استلام من الفرع"
     else:
+        # العنوان التفصيلي (أقرب نقطة دالة) — يُرسل لدرب السبيل وللمندوب الخاص
+        detailed = str(payload.get("address_details") or "").strip()
         raw_address = str(payload.get("address") or payload.get("customer_address") or "").strip()
-        full_address = " - ".join([x for x in (city, area or raw_address) if x])
+        if delivery_pricing_mode(theme_for_fee) == "darb":
+            if darb_assabil_service.quote_delivery_fee(city, area) is None:
+                raise HTTPException(status_code=422, detail="يرجى اختيار المدينة والمنطقة من القائمة")
+            if len(detailed) < 3:
+                raise HTTPException(status_code=422, detail="يرجى كتابة العنوان بالتفصيل أو أقرب نقطة دالة")
+            full_address = " - ".join([city, area, detailed])
+        else:
+            full_address = " - ".join([x for x in (city, area or raw_address, detailed) if x])
         if not full_address:
             raise HTTPException(status_code=422, detail="يرجى إدخال عنوان التوصيل")
 
@@ -717,13 +750,13 @@ def create_public_storefront_order(
             resolved_items.append((variant, product, qty, unit_price))
             affected_product_ids.add(product.id)
 
-        theme = cfg.theme_json if isinstance(cfg.theme_json, dict) else {}
-        if "storeName" in theme:
-            # تصميم قديم بالصيغة المسطحة: الواجهة تتجاهله وتستخدم القيم الافتراضية، فنفعل مثلها
-            theme = {}
-        delivery_fee, delivery_info = compute_delivery_fee(
-            theme, cfg.delivery_fee, subtotal=subtotal, city=city, is_pickup=is_pickup,
-        )
+        try:
+            delivery_fee, delivery_info = compute_delivery_fee(
+                theme_for_fee, cfg.delivery_fee, subtotal=subtotal, city=city, is_pickup=is_pickup,
+                area=area, gender=delivery_gender,
+            )
+        except DeliveryDestinationError as e:
+            raise HTTPException(status_code=422, detail=str(e))
         total_price = subtotal + delivery_fee
 
         lat_val = lng_val = None
@@ -743,6 +776,7 @@ def create_public_storefront_order(
             address=full_address[:255],
             customer_city=(city or None) if not is_pickup else None,
             customer_area=(area or None) if not is_pickup else None,
+            delivery_gender=delivery_gender if not is_pickup else None,
             customer_latitude=lat_val,
             customer_longitude=lng_val,
             social_media_source="المتجر الإلكتروني",
@@ -1039,6 +1073,7 @@ def create_public_return_exchange(
         customer_city=parent.customer_city,
         customer_area=parent.customer_area,
         customer_latitude=parent.customer_latitude,
+        delivery_gender=getattr(parent, "delivery_gender", None),
         customer_longitude=parent.customer_longitude,
         social_media_source="المتجر الإلكتروني",
         notes=f"{auto_note} — {reason}" if reason else auto_note,

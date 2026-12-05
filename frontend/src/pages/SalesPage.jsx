@@ -23,6 +23,7 @@ import SalesReturnExchangeModal from '../components/sales/SalesReturnExchangeMod
 import DeliveredOrderSummary from '../components/sales/DeliveredOrderSummary';
 import { useAuth } from '../context/AuthContext';
 import { parseOrderDestination, matchDestinationToCatalog } from '../utils/darbDestination';
+import { customerNameError, cleanCustomerName } from '../utils/customerName';
 import { FALLBACK_DARB_SERVICES, FALLBACK_DARB_CITIES } from '../constants/darbAssabilFallback';
 
 const playScanBeep = (isSuccess = true) => {
@@ -281,6 +282,9 @@ export default function SalesPage() {
     // 1. استخراج الوجهة المحفوظة فعلياً في الطلب (address أولاً ثم delivery_info)
     const { city, area, detailed } = parseOrderDestination(order);
     setDarbDetailedAddress(detailed || order.address || '');
+    // نوع التوصيل الذي اختاره الزبون (المتجر) أو المسجل مع الطلب
+    const savedGender = order.delivery_gender || (/\[نسائي\]/.test(order.delivery_info || '') ? 'نسائي' : null);
+    setDeliveryGender(savedGender === 'نسائي' ? 'نسائي' : 'رجالي');
     setSelectedDarbCity(city || 'طرابلس');
     setSelectedDarbArea(area || 'وسط المدينة');
 
@@ -871,6 +875,13 @@ const handleScanProduct = async (barcodeValue) => {
       return;
     }
 
+    // 2.1 اسم العميل: أكثر من حرفين وبدون أرقام أو رموز (نفس قاعدة الخادم والمتجر)
+    const nameError = customerNameError(newOrderForm.customer_name);
+    if (nameError) {
+      showToast(nameError, 'error');
+      return;
+    }
+
     // 3. قيد الهاتف الذكي: فحص الأرقام المدخلة (يجب أن تبدأ بـ 09 وتتكون من 10 أرقام)
     const phoneRegex = /^09\d{8}$/;
     for (const phone of cleanedPhones) {
@@ -897,7 +908,7 @@ const handleScanProduct = async (barcodeValue) => {
     // 5. بناء الـ Payload الموحد — خارج try/catch حتى يبقى متاحاً في catch block
     const finalAddress = `${selectedDarbCity} - ${selectedDarbArea || 'وسط المدينة'} - ${detailedAddr}`;
     const payload = {
-      customer_name:       newOrderForm.customer_name.trim(),
+      customer_name:       cleanCustomerName(newOrderForm.customer_name),
       customer_phones:     cleanedPhones,
       address:             finalAddress,
       social_media_source: newOrderForm.social_media_source?.trim() || null,
@@ -2393,6 +2404,31 @@ const updateEditVariantQty = (variantId, qty) => {
                           <span>{selectedOrder.address || '—'}</span>
                         </div>
 
+                        {/* نوع التوصيل الذي اختاره الزبون + موقعه على الخريطة (من المتجر الإلكتروني) */}
+                        {(selectedOrder.delivery_gender || (selectedOrder.customer_latitude && selectedOrder.customer_longitude)) && (
+                          <div className="flex flex-wrap items-center gap-1.5 sm:col-span-2" data-testid="order-customer-extras">
+                            {selectedOrder.delivery_gender && (
+                              <span className={`text-[11px] font-bold px-2 py-0.5 rounded-lg border ${
+                                selectedOrder.delivery_gender === 'نسائي'
+                                  ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                  : 'bg-blue-50 text-blue-800 border-blue-200'
+                              }`}>
+                                توصيل {selectedOrder.delivery_gender}
+                              </span>
+                            )}
+                            {selectedOrder.customer_latitude && selectedOrder.customer_longitude && (
+                              <a
+                                href={`https://www.google.com/maps?q=${selectedOrder.customer_latitude},${selectedOrder.customer_longitude}`}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-700"
+                              >
+                                <Navigation className="h-3 w-3" /> موقع الزبون على الخريطة
+                              </a>
+                            )}
+                          </div>
+                        )}
+
                         {/* إدارة نسخ أرقام الهواتف التفاعلية بلمسة واحدة */}
                         <div className="sm:col-span-2 space-y-1">
                           <span className="text-[10px] font-bold text-slate-400 block pr-1">أرقام الهواتف (اضغط على الرقم للنسخ):</span>
@@ -2680,6 +2716,9 @@ const updateEditVariantQty = (variantId, qty) => {
                     {/* محتوى خيار درب السبيل */}
                     {deliveryAssignMethod === 'darb_assabil' && (
                       <div className="bg-white border border-amber-200 rounded-xl p-3 space-y-3 text-xs">
+                        <p className="text-[10.5px] text-amber-800 bg-amber-50 rounded-lg px-2 py-1.5 font-bold" data-testid="darb-sent-fields-note">
+                          يُرسل لدرب السبيل حقولها فقط: الاسم، الهاتف، المدينة، المنطقة، العنوان، المنتجات، نوع التوصيل والملاحظات — بدون موقع الخريطة.
+                        </p>
                         <div className="flex items-start justify-between gap-2 text-slate-700 text-[11px]">
                           <span className="font-medium text-slate-500 shrink-0">عنوان التوصيل المسجل:</span>
                           <span className="font-bold text-slate-800 text-left">{selectedOrder.address || '—'}</span>
@@ -2744,6 +2783,25 @@ const updateEditVariantQty = (variantId, qty) => {
                     {/* محتوى خيار التوصيل الخاص / المحلي — يعتمد حصراً على قائمة موظفي التوصيل المسجلين */}
                     {deliveryAssignMethod === 'local' && (
                       <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2.5 text-xs">
+                        <div className="rounded-lg bg-slate-50 border border-slate-200 p-2 space-y-1 text-[11px] text-slate-700" data-testid="local-delivery-customer-card">
+                          <span className="font-bold text-slate-500 block">يظهر لموظف التوصيل:</span>
+                          <div className="font-bold">{selectedOrder.customer_name} — <span dir="ltr">{(selectedOrder.customer_phones || []).join(' / ')}</span></div>
+                          <div>{selectedOrder.address || '—'}</div>
+                          {selectedOrder.delivery_gender && <div>نوع التوصيل: <b>{selectedOrder.delivery_gender}</b></div>}
+                          {selectedOrder.notes && <div>ملاحظة: {selectedOrder.notes}</div>}
+                          {selectedOrder.customer_latitude && selectedOrder.customer_longitude ? (
+                            <a
+                              href={`https://www.google.com/maps?q=${selectedOrder.customer_latitude},${selectedOrder.customer_longitude}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 font-bold text-sky-700 hover:underline"
+                            >
+                              <Navigation className="h-3 w-3" /> موقع الزبون على الخريطة
+                            </a>
+                          ) : (
+                            <div className="text-slate-400">لم يرفق الزبون موقعه على الخريطة</div>
+                          )}
+                        </div>
                         <div className="space-y-1">
                           <label className="font-bold text-slate-700 block">
                             اختيار موظف التوصيل <span className="text-red-500">*</span>

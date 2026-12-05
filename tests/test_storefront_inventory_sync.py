@@ -96,6 +96,7 @@ def _order(db, items, **extra):
         "customer_phones": ["0912223344"],
         "customer_city": "طرابلس",
         "customer_area": "النوفليين",
+        "address_details": "قرب جامع التجربة",
         "fulfillment_method": "delivery",
         "items": items,
     }
@@ -153,8 +154,8 @@ def test_order_deducts_stock_logs_movement_and_syncs_totals(env):
     ], client_request_id="req-0001-abcdef")
     assert res["tracking_token"]
     assert res["subtotal_price"] == 400.0
-    assert res["delivery_fee"] == 10.0  # داخل طرابلس (الافتراضي)
-    assert res["total_price"] == 410.0
+    assert res["delivery_fee"] == 15.0  # درب السبيل: طرابلس (10) + النوفليين (5)
+    assert res["total_price"] == 415.0
 
     db.expire_all()
     black = db.get(ProductVariant, v_black_m)
@@ -206,7 +207,7 @@ def test_insufficient_stock_rejects_whole_order_without_partial_deduction(env):
 def test_delivery_fee_comes_from_store_settings_not_browser(env):
     db, admin = env["db"], env["admin"]
     storefront_router.update_my_storefront_config(payload={"store_theme": {
-        "checkout": {"homeCity": "طرابلس", "insideCityFee": 7, "outsideCityFee": 25, "freeDeliveryThreshold": 300},
+        "checkout": {"deliveryPricing": "manual", "homeCity": "طرابلس", "insideCityFee": 7, "outsideCityFee": 25, "freeDeliveryThreshold": 300},
     }}, db=db, current_user=admin)
     v = env["jacket_vids"][0]
 
@@ -322,7 +323,7 @@ def test_builder_save_syncs_identity_and_persists_images(env):
         "header": {"template": 3},
         "hero": {"template": 2, "images": [_png_data_url(), "/store-defaults/hero-warm-oasis.webp"], "bgImage": ""},
         "products": {"template": 2, "showFilters": False},
-        "checkout": {"insideCityFee": 12, "successMessage": "شكراً لطلبك"},
+        "checkout": {"deliveryPricing": "manual", "insideCityFee": 12, "successMessage": "شكراً لطلبك"},
         "footer": {"phones": [{"number": "0917778899"}], "workingHours": "9-5"},
     }
     res = storefront_router.update_my_storefront_config(
@@ -377,19 +378,22 @@ def test_return_cannot_exceed_already_returned_quantity(env):
 
 
 def test_delivery_fee_defaults_match_store_screen_before_any_design_is_saved(env):
-    """قبل حفظ أي تصميم تعرض الواجهة 10 داخل طرابلس و25 خارجها، فيجب أن يحسب الخادم نفس القيم."""
+    """قبل حفظ أي تصميم: أسعار درب السبيل هي الافتراضية في الواجهة والخادم معاً."""
     db = env["db"]
     v = env["jacket_vids"][0]
-    assert _order(db, [{"variant_id": v, "quantity": 1}])["delivery_fee"] == 10.0
-    assert _order(db, [{"variant_id": v, "quantity": 1}], customer_city="بنغازي")["delivery_fee"] == 25.0
+    assert _order(db, [{"variant_id": v, "quantity": 1}])["delivery_fee"] == 15.0
+    assert _order(db, [{"variant_id": v, "quantity": 1}], customer_city="بنغازي",
+                  customer_area="الصابري")["delivery_fee"] == 30.0
 
     # تصميم قديم محفوظ بالصيغة المسطحة يُعامل كأنه غير موجود (كما تفعل الواجهة)
     cfg = storefront_router._get_or_create_storefront_config(db)
     cfg.theme_json = {"storeName": "قديم", "checkout": {"insideCityFee": 99, "outsideCityFee": 99}}
     db.commit()
-    assert _order(db, [{"variant_id": v, "quantity": 1}], customer_city="مصراتة")["delivery_fee"] == 25.0
+    assert _order(db, [{"variant_id": v, "quantity": 1}], customer_city="مصراتة",
+                  customer_area="مصراتة")["delivery_fee"] == 20.0
 
-    # متجر قديم حفظ cart.deliveryFee فقط: يُطبَّق داخل وخارج المدينة (مثل mergeStoreConfig)
-    cfg.theme_json = {"initial": {"storeName": "x"}, "cart": {"deliveryFee": 15}}
+    # متجر قديم حفظ cart.deliveryFee فقط ويختار الأسعار اليدوية: يُطبَّق داخل وخارج المدينة
+    cfg.theme_json = {"initial": {"storeName": "x"}, "cart": {"deliveryFee": 15},
+                      "checkout": {"deliveryPricing": "manual"}}
     db.commit()
     assert _order(db, [{"variant_id": env["jacket_vids"][2], "quantity": 1}], customer_city="سبها")["delivery_fee"] == 15.0

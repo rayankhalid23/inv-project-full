@@ -150,6 +150,39 @@ DEFAULT_SERVICES = [
 ]
 
 
+# =============================================================================
+# تسعير التوصيل (مطابق لفواتير درب السبيل الفعلية)
+# =============================================================================
+# سعر الشحنة في فاتورة درب السبيل = نقل بين الفروع + توصيل للباب، وتُضاف 10 د.ل لخدمة التوصيل النسائي.
+# - نقل بين الفروع: يعتمد على مدينة الوجهة، والقيم أدناه للشحن من فرع طرابلس (فرع المتجر).
+#   مستخرجة من تفصيل الشحن (breakdown.branchToBranch) في شحنات الحساب الحقيقية.
+# - توصيل للباب: سعر كل منطقة (deliveryRate) من القائمة العامة GET /api/local/branches/public.
+DARB_BRANCH_TO_BRANCH_FEES: Dict[str, int] = {
+    "طرابلس": 10,
+    "مصراتة": 15, "الزاوية": 15, "الخمس": 15, "قصر خيار": 15,
+    "بنغازي": 20, "غريان": 20, "زوارة": 20, "صبراتة": 20,
+    "اجدابيا": 25, "سرت": 25, "رأس لانوف": 25, "البريقة": 25,
+    "العجيلات": 25, "ترهونة": 25, "بني وليد": 25,
+    "سبها": 30, "البيضاء": 30, "المرج": 30, "الجفرة": 30,
+    "طبرق": 35, "درنة": 35, "القبة": 35,
+    "الكفرة": 45, "جالو اوجلة": 45,
+}
+DARB_FEMALE_SERVICE_FEE = 10
+FEMALE_GENDER_LABEL = "نسائي"
+MALE_GENDER_LABEL = "رجالي"
+_SNAPSHOT_PATH = os.path.join(os.path.dirname(__file__), "darb_pricing_snapshot.json")
+
+
+def is_office_pickup_area(area: str) -> bool:
+    """مناطق «استلام من المكتب» لدى درب السبيل — لا نعرضها في المتجر."""
+    return "استلام" in (area or "")
+
+
+def normalize_delivery_gender(value: Any) -> str:
+    v = str(value or "").strip().lower()
+    return FEMALE_GENDER_LABEL if v in ("نسائي", "female", "f", "women", "woman") else MALE_GENDER_LABEL
+
+
 class DarbAssabilService:
     """
     خدمة التكامل والربط مع شركة الشحن 'درب السبيل' (Darb Assabil API)
@@ -166,6 +199,8 @@ class DarbAssabilService:
         self.timeout = 15
         self._cities_cache: Optional[Dict[str, List[str]]] = None
         self._cities_cache_at = 0.0
+        self._rates_cache: Optional[Dict[str, Dict[str, int]]] = None
+        self._rates_cache_at = 0.0
 
     @property
     def base_url(self) -> str:
@@ -413,6 +448,87 @@ class DarbAssabilService:
         self._cities_cache_at = now
         return result
 
+    # ------------------------------------------------------------------
+    # أسعار التوصيل للمتجر الإلكتروني
+    # ------------------------------------------------------------------
+    def _fetch_area_rates_from_api(self) -> Optional[Dict[str, Dict[str, int]]]:
+        """{المدينة: {المنطقة: سعر التوصيل للباب}} من القائمة العامة لفروع درب السبيل (قراءة فقط)."""
+        try:
+            res = requests.get(f"{self.base_url}/api/local/branches/public", timeout=self.timeout)
+            if res.status_code != 200:
+                logger.warning(f"[DARB ASSABIL] branches/public أعاد {res.status_code}")
+                return None
+            data = res.json()
+            results = data.get("data", {}).get("results", []) if isinstance(data.get("data"), dict) else []
+            rates: Dict[str, Dict[str, int]] = {}
+            for branch in results:
+                city = (branch.get("city") or "").strip()
+                for a in branch.get("areas") or []:
+                    if not isinstance(a, dict):
+                        continue
+                    name = (a.get("area") or a.get("name") or "").strip()
+                    if not city or not name:
+                        continue
+                    try:
+                        rate = int(round(float(a.get("deliveryRate") or 0)))
+                    except (TypeError, ValueError):
+                        rate = 0
+                    # بعض المناطق مكررة في القائمة؛ نعتمد أول ظهور
+                    rates.setdefault(city, {}).setdefault(name, max(0, rate))
+            return rates if len(rates) > 5 else None
+        except Exception as e:
+            logger.warning(f"[DARB ASSABIL] تعذر جلب أسعار المناطق: {e}")
+            return None
+
+    @staticmethod
+    def _load_rates_snapshot() -> Dict[str, Dict[str, int]]:
+        try:
+            with open(_SNAPSHOT_PATH, encoding="utf-8") as f:
+                return {c: {a: int(r) for a, r in areas.items()} for c, areas in json.load(f)["cities"].items()}
+        except Exception as e:
+            logger.error(f"[DARB ASSABIL] تعذر قراءة نسخة الأسعار الاحتياطية: {e}")
+            return {}
+
+    def get_area_rates(self) -> Dict[str, Dict[str, int]]:
+        now = time.time()
+        if self._rates_cache and (now - self._rates_cache_at) < self._CITIES_CACHE_TTL:
+            return self._rates_cache
+        rates = self._fetch_area_rates_from_api() or self._load_rates_snapshot()
+        self._rates_cache, self._rates_cache_at = rates, now
+        return rates
+
+    def get_storefront_destinations(self) -> List[Dict[str, Any]]:
+        """
+        المدن والمناطق التي يختار منها زبون المتجر مع أسعارها.
+        مدن بدون سعر نقل معروف ومناطق «استلام من المكتب» لا تُعرض.
+        """
+        rates = self.get_area_rates()
+        out = []
+        for city, branch_fee in DARB_BRANCH_TO_BRANCH_FEES.items():
+            areas = [
+                {"name": a, "door_fee": r, "fee": branch_fee + r}
+                for a, r in (rates.get(city) or {}).items()
+                if not is_office_pickup_area(a)
+            ]
+            if not areas:
+                continue
+            # المنطقة التي تحمل اسم المدينة أولاً ثم أبجدياً
+            areas.sort(key=lambda x: (x["name"] != city, x["name"]))
+            out.append({"city": city, "branch_fee": branch_fee, "areas": areas})
+        return out
+
+    def quote_delivery_fee(self, city: str, area: str, gender: Any = None) -> Optional[int]:
+        """سعر توصيل درب السبيل لوجهة معينة، أو None إن لم تكن الوجهة ضمن القائمة."""
+        city, area = (city or "").strip(), (area or "").strip()
+        branch_fee = DARB_BRANCH_TO_BRANCH_FEES.get(city)
+        if branch_fee is None or not area or is_office_pickup_area(area):
+            return None
+        door_fee = (self.get_area_rates().get(city) or {}).get(area)
+        if door_fee is None:
+            return None
+        extra = DARB_FEMALE_SERVICE_FEE if normalize_delivery_gender(gender) == FEMALE_GENDER_LABEL else 0
+        return branch_fee + door_fee + extra
+
     def create_contact_or_get_id(self, customer_phone: str, customer_name: str) -> Optional[str]:
         """
         التحقق من وجود الزبون أو إنشائه للحصول على RECEIVER_CONTACT_ID
@@ -520,6 +636,12 @@ class DarbAssabilService:
         service_id = order_data.get("service")
         if not service_id or len(str(service_id)) != 24:
             service_id = DEFAULT_SERVICES[0]["id"]
+        # نوع المندوب هو ما يحدد الباقة: درب السبيل تسعّر وتُسند حسب الباقة لا حسب الملاحظة،
+        # فاختيار «نسائي» مع باقة رجالية كان يُرسل مندوباً رجالياً بسعر رجالي.
+        male_id, female_id = DEFAULT_SERVICES[0]["id"], DEFAULT_SERVICES[1]["id"]
+        if order_data.get("delivery_gender") and str(service_id) in (male_id, female_id, self.account_id, "67f19a776dabff22987169e9"):
+            is_female = normalize_delivery_gender(order_data.get("delivery_gender")) == FEMALE_GENDER_LABEL
+            service_id = female_id if is_female else male_id
 
         # تحديد المدينة والمنطقة المتوافقة مع فروع وشبكة درب السبيل
         raw_city = str(order_data.get("city") or "طرابلس").strip()

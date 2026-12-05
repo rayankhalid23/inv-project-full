@@ -154,14 +154,14 @@ def test_public_storefront_order_stock_and_idempotency(storefront_env):
         "customer_phones": ["0915556677"],
         "customer_city": "طرابلس",
         "customer_area": "بن عاشور",
-        "address": "شارع الجمهورية - بن عاشور",
+        "address_details": "شارع الجمهورية قرب الجامع",
         "notes": "التوصيل بعد الساعة 5 مساءً",
         "idempotency_key": "idem-bellagio-001",
         "items": [{"variant_id": vid, "quantity": 2}],
     }
     o1 = storefront_router.create_public_storefront_order("bellagio", payload=order_payload, db=db)
     oid = o1["order_id"]
-    assert o1["total_price"] == 370.0  # 2 * 180 + 10 delivery
+    assert o1["total_price"] == 375.0  # 2 * 180 + 15 (درب السبيل: نقل 10 + توصيل بن عاشور 5)
 
     # إعادة إرسال نفس الطلب بنفس idempotency_key لا يكرر الطلب ولا يخصم المخزون مرتين
     o2 = storefront_router.create_public_storefront_order("bellagio", payload=order_payload, db=db)

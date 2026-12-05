@@ -1,14 +1,18 @@
 import { isNetworkError } from './netErrors';
+import { customerNameError } from './customerName';
 
 const MIN_PHONE_LENGTH = 8;
 
 export const phoneFieldId = (idx) => `phone-${idx}`;
 
 /** يعيد قائمة أخطاء النموذج بنفس ترتيب ظهور الحقول، حتى يكون الأول هو الأعلى في الشاشة. */
-export function validateCheckout(customer, { isPickup = false } = {}) {
+export function validateCheckout(customer, { isPickup = false, darbPricing = false } = {}) {
   const errors = [];
   if (!String(customer?.name || '').trim()) {
     errors.push({ field: 'name', message: 'يرجى إدخال الاسم الكامل' });
+  } else {
+    const nameError = customerNameError(customer.name);
+    if (nameError) errors.push({ field: 'name', message: nameError });
   }
 
   const phones = Array.isArray(customer?.phones) && customer.phones.length ? customer.phones : [''];
@@ -24,7 +28,10 @@ export function validateCheckout(customer, { isPickup = false } = {}) {
   });
 
   if (!isPickup && !String(customer?.area || '').trim()) {
-    errors.push({ field: 'area', message: 'يرجى كتابة المنطقة / الحي' });
+    errors.push({ field: 'area', message: darbPricing ? 'يرجى اختيار المنطقة من القائمة' : 'يرجى كتابة المنطقة / الحي' });
+  }
+  if (!isPickup && darbPricing && String(customer?.addressDetails || '').trim().length < 3) {
+    errors.push({ field: 'addressDetails', message: 'يرجى كتابة العنوان بالتفصيل أو أقرب نقطة دالة' });
   }
   return errors;
 }
@@ -35,6 +42,7 @@ const FIELD_BY_API_KEY = {
   customer_phones: { field: phoneFieldId(0), message: 'تحقق من رقم الهاتف' },
   customer_area: { field: 'area', message: 'تحقق من المنطقة / الحي' },
   customer_address: { field: 'area', message: 'تحقق من المنطقة / الحي' },
+  address_details: { field: 'addressDetails', message: 'تحقق من العنوان بالتفصيل' },
 };
 
 /**
@@ -59,7 +67,8 @@ export function classifyOrderError(err) {
   }
 
   if (typeof detail === 'string' && detail.trim()) {
-    if (/اسم الزبون/.test(detail)) return { field: 'name', message: detail };
+    if (/اسم (الزبون|العميل)/.test(detail)) return { field: 'name', message: detail };
+    if (/أقرب نقطة دالة|العنوان بالتفصيل/.test(detail)) return { field: 'addressDetails', message: detail };
     if (/رقم (ال)?هاتف/.test(detail)) return { field: phoneFieldId(0), message: detail };
     if (/المنطقة|العنوان/.test(detail)) return { field: 'area', message: detail };
     return general(detail);

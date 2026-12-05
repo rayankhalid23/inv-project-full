@@ -119,6 +119,7 @@ def init_db():
                 ("idempotency_key", "VARCHAR(64) NULL"),
                 ("customer_city", "VARCHAR(100) NULL"),
                 ("customer_area", "VARCHAR(255) NULL"),
+                ("delivery_gender", "VARCHAR(20) NULL"),
             ]
             for col_name, col_type in order_columns_to_add:
                 try:

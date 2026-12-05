@@ -312,6 +312,7 @@ export const DEFAULT_STORE_CONFIG = {
 
   // 7. بيانات العميل والتوصيل
   checkout: {
+    deliveryPricing: 'darb', // 'darb': أسعار درب السبيل حسب المدينة والمنطقة | 'manual': داخل/خارج المدينة
     homeCity: 'طرابلس',
     insideCityFee: 10,
     outsideCityFee: 25,
@@ -468,6 +469,7 @@ export function mergeStoreConfig(saved) {
   const checkout = pick('checkout');
   // توافق خلفي تام مع المتاجر القديمة التي حفظت cart.deliveryFee فقط
   const legacyFee = src.cart?.deliveryFee !== undefined ? Number(src.cart.deliveryFee) : null;
+  checkout.deliveryPricing = src.checkout?.deliveryPricing === 'manual' ? 'manual' : 'darb';
   checkout.homeCity = src.checkout?.homeCity || d.checkout.homeCity;
   checkout.insideCityFee =
     src.checkout?.insideCityFee !== undefined

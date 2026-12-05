@@ -185,6 +185,12 @@ export const orderApi = {
                     address:        d.customer?.address,
                     social_media_source: d.customer?.source,
                     notes:          d.customer?.notes,
+                    order_source:   d.order_source || 'pos',
+                    customer_city:  d.customer?.city || null,
+                    customer_area:  d.customer?.area || null,
+                    customer_latitude:  d.customer?.latitude ?? null,
+                    customer_longitude: d.customer?.longitude ?? null,
+                    delivery_gender:    d.customer?.delivery_gender || null,
                     // الموظفون
                     created_by_name:          d.personnel?.created_by,
                     inventory_employee_name:   d.personnel?.inventory_employee,

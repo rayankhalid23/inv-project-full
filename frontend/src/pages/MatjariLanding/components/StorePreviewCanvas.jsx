@@ -16,6 +16,7 @@ import {
   getAutoContrastText,
 } from '../data/builderDefaults';
 import { mediaUrl, onImageError } from '../../../utils/media';
+import { API_BASE_URL } from '../../../config/api';
 import { StoreEdgeDivider } from './StoreEdgeDivider';
 import { FieldError, StoreErrorToast } from './CheckoutFeedback';
 import { validateCheckout, classifyOrderError, phoneFieldId } from '../../../utils/checkoutValidation';
@@ -34,6 +35,19 @@ import {
 export { LIBYA_CITIES };
 
 const FALLBACK_IMG = DEFAULT_HERO_IMAGE;
+
+// قائمة درب السبيل ثابتة تقريباً: نجلبها مرة واحدة لكل فتح للصفحة
+let cachedDarbDestinations = null;
+async function fetchDarbDestinations(slug) {
+  if (cachedDarbDestinations) return cachedDarbDestinations;
+  const resp = await fetch(`${API_BASE_URL}/saas/storefront/public/${encodeURIComponent(slug || 'store')}/delivery-destinations`);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const data = await resp.json();
+  const cities = Array.isArray(data?.cities) ? data.cities.filter((c) => Array.isArray(c?.areas) && c.areas.length) : [];
+  if (!cities.length) throw new Error('empty');
+  cachedDarbDestinations = { status: 'ready', cities, female_fee: Number(data.female_fee ?? 10) };
+  return cachedDarbDestinations;
+}
 
 const resolveImg = (src) => {
   if (!src) return FALLBACK_IMG;
@@ -304,6 +318,7 @@ export default function StorePreviewCanvas({
   const checkoutFormRef = useRef(null);
   const [customer, setCustomer] = useState({
     name: '', phones: [''], city: config.checkout?.homeCity || 'طرابلس', area: '', notes: '',
+    addressDetails: '', gender: 'رجالي',
   });
 
   // نطاق التخزين المحلي الخاص بهذا المتجر على جهاز الزبون فقط (لا يُحفظ في قاعدة البيانات)
@@ -326,6 +341,8 @@ export default function StorePreviewCanvas({
   const [handoffSyncedNotice, setHandoffSyncedNotice] = useState(false);
   // موقع التسليم اختياري ويخص هذا الطلب فقط (لا يُحفظ في ملف الزبون على الجهاز)
   const [customerLocation, setCustomerLocation] = useState(null);
+  // مدن ومناطق درب السبيل وأسعارها: { status: 'idle'|'loading'|'ready'|'error', cities, female_fee }
+  const [darbDestinations, setDarbDestinations] = useState(() => cachedDarbDestinations || { status: 'idle', cities: [] });
   const [locationBusy, setLocationBusy] = useState(false);
   const [locationError, setLocationError] = useState('');
   const [customerPushBusy, setCustomerPushBusy] = useState(false);
@@ -406,6 +423,8 @@ export default function StorePreviewCanvas({
           phones: savedPhones,
           city: parsedP.city || prev.city || config.checkout?.homeCity || 'طرابلس',
           area: parsedP.area || prev.area || '',
+          addressDetails: parsedP.addressDetails || prev.addressDetails || '',
+          gender: parsedP.gender === 'نسائي' ? 'نسائي' : 'رجالي',
         }));
       }
     } catch {}
@@ -656,6 +675,8 @@ export default function StorePreviewCanvas({
           phones: customer.phones,
           city: customer.city,
           area: customer.area,
+          addressDetails: customer.addressDetails,
+          gender: customer.gender,
         })
       );
     } catch {}
@@ -1004,12 +1025,46 @@ export default function StorePreviewCanvas({
   const outsideCityFee = Number(CK.outsideCityFee ?? insideCityFee);
   const freeDeliveryThreshold = Math.max(0, Number(CK.freeDeliveryThreshold || 0));
   const effectiveFulfillment = CK.allowStorePickup && fulfillmentMethod === 'pickup' ? 'pickup' : 'delivery';
+  const darbPricing = CK.deliveryPricing !== 'manual';
+
+  const loadDarbDestinations = () => {
+    setDarbDestinations((prev) => ({ ...prev, status: 'loading' }));
+    fetchDarbDestinations(resolvedStoreSlug)
+      .then((data) => setDarbDestinations(data))
+      .catch(() => setDarbDestinations({ status: 'error', cities: [] }));
+  };
+
+  useEffect(() => {
+    if (darbPricing && darbDestinations.status === 'idle') loadDarbDestinations();
+  }, [darbPricing]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // المدينة/المنطقة المحفوظة من طلب سابق يجب أن تكون ضمن قائمة درب السبيل، وإلا نصفّرها
+  useEffect(() => {
+    if (!darbPricing || darbDestinations.status !== 'ready') return;
+    const cities = darbDestinations.cities;
+    setCustomer((prev) => {
+      const cityObj = cities.find((c) => c.city === prev.city) || cities.find((c) => c.city === homeCity) || cities[0];
+      if (!cityObj) return prev;
+      const areaOk = cityObj.areas.some((a) => a.name === prev.area);
+      if (cityObj.city === prev.city && (areaOk || !prev.area)) return prev;
+      return { ...prev, city: cityObj.city, area: areaOk ? prev.area : '' };
+    });
+  }, [darbPricing, darbDestinations]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const cartCount = cart.reduce((s, i) => s + i.qty, 0);
   const subtotal = cart.reduce((s, i) => s + i.qty * Number(i.price || 0), 0);
   const qualifiesForFreeDelivery =
     effectiveFulfillment === 'delivery' && freeDeliveryThreshold > 0 && subtotal >= freeDeliveryThreshold;
-  const rawCityDeliveryFee = customer.city === homeCity ? insideCityFee : outsideCityFee;
+  // أسعار درب السبيل (الافتراضي): نقل بين الفروع + توصيل للباب + إضافة التوصيل النسائي
+  const darbCity = darbPricing ? (darbDestinations?.cities || []).find((c) => c.city === customer.city) : null;
+  const darbArea = darbCity ? darbCity.areas.find((a) => a.name === customer.area) : null;
+  const darbFemaleFee = customer.gender === 'نسائي' ? Number(darbDestinations?.female_fee ?? 10) : 0;
+  const darbQuote = darbArea ? darbArea.fee + darbFemaleFee : null;
+  const rawCityDeliveryFee = darbPricing
+    ? (darbQuote ?? 0)
+    : (customer.city === homeCity ? insideCityFee : outsideCityFee);
+  const deliveryFeePending =
+    darbPricing && effectiveFulfillment === 'delivery' && cart.length > 0 && !qualifiesForFreeDelivery && darbQuote == null;
   const deliveryFee =
     cart.length === 0 || effectiveFulfillment === 'pickup' || qualifiesForFreeDelivery
       ? 0
@@ -1253,7 +1308,7 @@ export default function StorePreviewCanvas({
   const submitOrder = async (e) => {
     e.preventDefault();
     setGeneralError('');
-    const errors = validateCheckout(customer, { isPickup: effectiveFulfillment === 'pickup' });
+    const errors = validateCheckout(customer, { isPickup: effectiveFulfillment === 'pickup', darbPricing });
     if (errors.length) return showFieldErrors(errors);
     setFieldErrors({});
     if (cart.length === 0) return setGeneralError('السلة فارغة، أضف منتجاً قبل تأكيد الطلب');
@@ -1266,6 +1321,7 @@ export default function StorePreviewCanvas({
       fulfillment: effectiveFulfillment,
       city: customer.city,
       area: customer.area.trim(),
+      gender: customer.gender,
       customerName: customer.name.trim(),
     };
 
@@ -1282,6 +1338,8 @@ export default function StorePreviewCanvas({
       effectiveFulfillment,
       customer.city,
       customer.area.trim(),
+      customer.addressDetails.trim(),
+      customer.gender,
     ]);
     if (orderAttemptRef.current.signature !== signature) {
       // randomUUID غير متاح على اتصال HTTP العادي، فنبني مفتاحاً بديلاً
@@ -1300,6 +1358,8 @@ export default function StorePreviewCanvas({
         customer_city: effectiveFulfillment === 'pickup' ? homeCity : customer.city,
         customer_area: effectiveFulfillment === 'pickup' ? 'استلام من الفرع' : customer.area.trim(),
         customer_address: effectiveFulfillment === 'pickup' ? 'استلام من الفرع' : customer.area.trim(),
+        address_details: effectiveFulfillment === 'pickup' ? '' : customer.addressDetails.trim(),
+        delivery_gender: customer.gender,
         notes: customer.notes.trim(),
         delivery_fee: deliveryFee,
         fulfillment_method: effectiveFulfillment,
@@ -1315,6 +1375,8 @@ export default function StorePreviewCanvas({
         // الاستلام من الفرع لا يمحو عنوان الزبون المحفوظ
         city: customer.city,
         area: customer.area.trim(),
+        addressDetails: customer.addressDetails.trim(),
+        gender: customer.gender,
       };
       try {
         localStorage.setItem(profileStorageKey, JSON.stringify(savedProfile));
@@ -1330,6 +1392,8 @@ export default function StorePreviewCanvas({
         phones: savedProfile.phones.length ? savedProfile.phones : [''],
         city: savedProfile.city,
         area: savedProfile.area,
+        addressDetails: savedProfile.addressDetails,
+        gender: savedProfile.gender,
         notes: '',
       });
       setView('success');
@@ -3682,7 +3746,11 @@ export default function StorePreviewCanvas({
     },
   });
   const hasRequiredDeliveryInfo =
-    effectiveFulfillment === 'pickup' || Boolean(customer.city && customer.area && customer.area.trim().length > 0);
+    effectiveFulfillment === 'pickup' ||
+    Boolean(
+      customer.city && customer.area && customer.area.trim().length > 0 &&
+      (!darbPricing || (darbArea && customer.addressDetails.trim().length >= 3))
+    );
 
   const renderCheckout = () => (
     <form ref={checkoutFormRef} noValidate onSubmit={submitOrder} onClick={handleSectionClick('checkout')} className={`min-h-full flex flex-col ${sectionInteractiveCls} ${sectionRing('checkout')}`} style={{ backgroundColor: config.initial.storeBgColor, color: unifiedTextColor }}>
@@ -3703,6 +3771,8 @@ export default function StorePreviewCanvas({
                 phones: ['0912345678'],
                 city: homeCity,
                 area: 'حي الأندلس',
+                addressDetails: 'قرب جامع الأندلس',
+                gender: 'رجالي',
                 notes: '',
               })
             }
@@ -3783,7 +3853,95 @@ export default function StorePreviewCanvas({
             </button>
           )}
         </div>
-        {effectiveFulfillment === 'delivery' && (
+        {effectiveFulfillment === 'delivery' && darbPricing && (
+          <div data-testid="darb-destination" className="space-y-3.5">
+            {darbDestinations.status === 'error' ? (
+              <div className="rounded-xl border p-3 text-[12px] font-bold flex items-center justify-between gap-2" style={{ borderColor: '#F43F5E' }}>
+                <span className="text-rose-500">تعذر تحميل مناطق التوصيل</span>
+                <button type="button" onClick={loadDarbDestinations} className="underline cursor-pointer" style={{ color: primary }}>
+                  إعادة المحاولة
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[12px] font-bold mb-1.5 opacity-75">المدينة</label>
+                  <select
+                    data-testid="darb-city-select"
+                    className={inputCls}
+                    style={{ color: '#0F172A', borderColor: cardBorderClr }}
+                    value={customer.city}
+                    disabled={darbDestinations.status !== 'ready'}
+                    onChange={(e) => { clearFieldError('area'); setCustomer({ ...customer, city: e.target.value, area: '' }); }}
+                  >
+                    {darbDestinations.status !== 'ready' && <option value={customer.city}>جاري التحميل...</option>}
+                    {darbDestinations.cities.map((c) => (<option key={c.city} value={c.city}>{c.city}</option>))}
+                  </select>
+                </div>
+                <div data-field-wrap>
+                  <label className="block text-[12px] font-bold mb-1.5 opacity-75">المنطقة</label>
+                  <select
+                    data-testid="darb-area-select"
+                    className={inputCls}
+                    {...fieldProps('area')}
+                    style={{ ...fieldProps('area').style, color: '#0F172A' }}
+                    value={darbArea ? customer.area : ''}
+                    disabled={!darbCity}
+                    onChange={(e) => { clearFieldError('area'); setCustomer({ ...customer, area: e.target.value }); }}
+                  >
+                    <option value="">اختر المنطقة</option>
+                    {(darbCity?.areas || []).map((a) => (
+                      <option key={a.name} value={a.name}>{a.name} — {a.fee} د.ل</option>
+                    ))}
+                  </select>
+                  <FieldError id="area" message={fieldErrors.area} />
+                </div>
+              </div>
+            )}
+            <div>
+              <label className="block text-[12px] font-bold mb-1.5 opacity-75">نوع التوصيل</label>
+              <div
+                data-testid="delivery-gender-toggle"
+                className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl border"
+                style={{ backgroundColor: cardSurfaceBg, borderColor: cardBorderClr }}
+              >
+                {[
+                  { id: 'رجالي', label: 'مندوب رجالي', extra: 0 },
+                  { id: 'نسائي', label: 'مندوبة نسائية', extra: Number(darbDestinations?.female_fee ?? 10) },
+                ].map((g) => (
+                  <button
+                    key={g.id}
+                    type="button"
+                    data-testid={`gender-${g.id === 'نسائي' ? 'female' : 'male'}`}
+                    onClick={(e) => { e.stopPropagation(); setCustomer({ ...customer, gender: g.id }); }}
+                    className="h-9 px-2 rounded-xl text-[11.5px] font-bold flex items-center justify-center gap-1 transition cursor-pointer"
+                    style={
+                      customer.gender === g.id
+                        ? { backgroundColor: primary, color: btnTextColor }
+                        : { color: unifiedTextColor, opacity: 0.7 }
+                    }
+                  >
+                    <span className="truncate">{g.label}</span>
+                    {g.extra > 0 && <span className="text-[10.5px] opacity-80 shrink-0">(+{g.extra} د.ل)</span>}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div data-field-wrap>
+              <label className="block text-[12px] font-bold mb-1.5 opacity-75">العنوان بالتفصيل / أقرب نقطة دالة</label>
+              <input
+                data-testid="address-details-input"
+                className={inputCls}
+                {...fieldProps('addressDetails')}
+                value={customer.addressDetails}
+                onChange={(e) => { clearFieldError('addressDetails'); setCustomer({ ...customer, addressDetails: e.target.value }); }}
+                placeholder="مثال: قرب جامع ...، عمارة ...، الدور ..."
+              />
+              <FieldError id="addressDetails" message={fieldErrors.addressDetails} />
+            </div>
+          </div>
+        )}
+        {effectiveFulfillment === 'delivery' && !darbPricing && (
           <div className="grid grid-cols-2 gap-2.5">
             <div>
               <label className="block text-[12px] font-bold mb-1.5 opacity-75">المدينة</label>
@@ -3863,11 +4021,17 @@ export default function StorePreviewCanvas({
             <span>
               {effectiveFulfillment === 'pickup'
                 ? 'استلام من الفرع'
+                : darbPricing && darbArea
+                ? `التوصيل (${customer.city} - ${customer.area}${customer.gender === 'نسائي' ? ' · نسائي' : ''})`
                 : `سعر التوصيل (${customer.city})`}
             </span>
-            <span className={deliveryFee === 0 ? 'text-emerald-600 font-bold' : ''}>
-              {deliveryFee === 0 ? 'مجاني' : fmt(deliveryFee)}
-            </span>
+            {deliveryFeePending ? (
+              <span data-testid="delivery-fee-pending" className="text-[12px] opacity-70">اختر المنطقة</span>
+            ) : (
+              <span data-testid="delivery-fee-value" className={deliveryFee === 0 ? 'text-emerald-600 font-bold' : ''}>
+                {deliveryFee === 0 ? 'مجاني' : fmt(deliveryFee)}
+              </span>
+            )}
           </div>
           {qualifiesForFreeDelivery && (
             <p className="text-[11px] font-bold text-emerald-600 flex items-center gap-1">
@@ -3890,7 +4054,11 @@ export default function StorePreviewCanvas({
               color: storeBgIsDark ? '#FCD34D' : '#92400E',
             }}
           >
-            يرجى كتابة المنطقة / الحي لإتمام الطلب
+            {!darbPricing
+              ? 'يرجى كتابة المنطقة / الحي لإتمام الطلب'
+              : !darbArea
+              ? 'اختر المنطقة لحساب سعر التوصيل'
+              : 'اكتب العنوان بالتفصيل أو أقرب نقطة دالة لإتمام الطلب'}
           </p>
         )}
 

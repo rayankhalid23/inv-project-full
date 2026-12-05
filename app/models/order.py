@@ -96,6 +96,7 @@ class Order(BaseModel):
     idempotency_key = Column(String(64), nullable=True, unique=True)
     customer_city = Column(String(100), nullable=True)
     customer_area = Column(String(255), nullable=True)
+    delivery_gender = Column(String(20), nullable=True)  # 'رجالي' | 'نسائي' — نوع المندوب الذي اختاره الزبون
 
     # حقول التوقيت (الموجودة في أسفل الصورة)
     created_at = Column(TIMESTAMP, server_default=func.now())

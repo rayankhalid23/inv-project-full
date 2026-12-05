@@ -1217,6 +1217,11 @@ export default function DeliveryOrdersPage() {
                         <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                         <span>{ord.address || 'بدون عنوان'}</span>
                       </div>
+                      {ord.delivery_gender === 'نسائي' && (
+                        <div data-testid="driver-female-delivery" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 font-extrabold text-[11px]">
+                          الزبون طلب توصيل نسائي
+                        </div>
+                      )}
                       {ord.notes && (
                         <div className="flex items-start gap-1.5 text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2 font-bold">
                           <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />

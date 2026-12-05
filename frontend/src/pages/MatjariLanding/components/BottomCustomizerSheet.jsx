@@ -1386,8 +1386,36 @@ export default function BottomCustomizerSheet({
           <>
             <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5">
               <span className="text-[12.5px] font-bold text-slate-800 block">
-                تسعير التوصيل حسب المدينة (ليبيا)
+                تسعير التوصيل
               </span>
+              <div data-testid="delivery-pricing-mode" className="grid grid-cols-2 gap-1.5">
+                {[
+                  { id: 'darb', label: 'أسعار درب السبيل' },
+                  { id: 'manual', label: 'أسعار يدوية' },
+                ].map((m) => {
+                  const active = (config.checkout?.deliveryPricing === 'manual' ? 'manual' : 'darb') === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      data-testid={`delivery-pricing-${m.id}`}
+                      onClick={() => updateConfig('checkout', { deliveryPricing: m.id })}
+                      className={`h-9 rounded-lg border text-[11.5px] font-bold transition ${
+                        active ? 'bg-[#800000] border-[#800000] text-white' : 'bg-white border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {config.checkout?.deliveryPricing !== 'manual' ? (
+                <p className="text-[11px] text-slate-500 leading-relaxed">
+                  الزبون يختار المدينة والمنطقة من قائمة درب السبيل، ويُحسب السعر تلقائياً كما في فاتورة درب السبيل
+                  (نقل بين الفروع + توصيل للباب)، ويختار توصيل رجالي أو نسائي (+10 د.ل).
+                </p>
+              ) : (
+                <>
               <div>
                 <label className="block text-[11.5px] font-semibold text-slate-600 mb-1">
                   المدينة الرئيسية لمتجرك
@@ -1439,6 +1467,8 @@ export default function BottomCustomizerSheet({
                   />
                 </div>
               </div>
+                </>
+              )}
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                   توصيل مجاني للطلبات فوق (د.ل) — اتركه 0 لإيقافه

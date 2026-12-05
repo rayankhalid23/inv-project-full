@@ -267,11 +267,25 @@ DEFAULT_INSIDE_CITY_FEE = Decimal("10")
 DEFAULT_OUTSIDE_CITY_FEE = Decimal("25")
 
 
+class DeliveryDestinationError(ValueError):
+    """الوجهة غير موجودة في قائمة درب السبيل — رسالة الخطأ تُعرض للزبون كما هي."""
+
+
+def delivery_pricing_mode(theme: Optional[dict]) -> str:
+    """'darb' (الافتراضي): أسعار درب السبيل حسب المدينة والمنطقة | 'manual': داخل/خارج المدينة."""
+    theme = theme if isinstance(theme, dict) else {}
+    checkout_cfg = theme.get("checkout") if isinstance(theme.get("checkout"), dict) else {}
+    return "manual" if checkout_cfg.get("deliveryPricing") == "manual" else "darb"
+
+
 def compute_delivery_fee(theme: Optional[dict], default_fee: Any = None, *, subtotal: Decimal,
-                         city: Optional[str], is_pickup: bool) -> Tuple[Decimal, str]:
+                         city: Optional[str], is_pickup: bool, area: Optional[str] = None,
+                         gender: Any = None) -> Tuple[Decimal, str]:
     """
     نفس معادلة واجهة المتجر حرفياً حتى يطابق ما يدفعه الزبون ما رآه على الشاشة:
-    داخل المدينة / خارجها / توصيل مجاني فوق حد معيّن / استلام من الفرع.
+    - أسعار درب السبيل (الافتراضي): نقل بين الفروع + توصيل للباب + 10 للتوصيل النسائي.
+    - أو يدوياً: داخل المدينة / خارجها.
+    ثم توصيل مجاني فوق حد معيّن / استلام من الفرع.
     (default_fee محفوظ للتوافق فقط؛ الواجهة لا تعتمد عليه.)
     """
     if is_pickup:
@@ -279,6 +293,20 @@ def compute_delivery_fee(theme: Optional[dict], default_fee: Any = None, *, subt
     theme = theme if isinstance(theme, dict) else {}
     checkout_cfg = theme.get("checkout") if isinstance(theme.get("checkout"), dict) else {}
     cart_cfg = theme.get("cart") if isinstance(theme.get("cart"), dict) else {}
+    free_threshold = _to_decimal(checkout_cfg.get("freeDeliveryThreshold"), Decimal("0.00"))
+    is_free = free_threshold > 0 and subtotal >= free_threshold
+
+    if delivery_pricing_mode(theme) == "darb":
+        from app.services.darb_assabil_service import darb_assabil_service, normalize_delivery_gender
+        chosen_city, chosen_area = (city or "").strip(), (area or "").strip()
+        gender_label = normalize_delivery_gender(gender)
+        quote = darb_assabil_service.quote_delivery_fee(chosen_city, chosen_area, gender_label)
+        if quote is None:
+            raise DeliveryDestinationError("يرجى اختيار المدينة والمنطقة من القائمة")
+        fee = Decimal("0.00") if is_free else Decimal(str(quote))
+        label = "توصيل مجاني" if is_free else "توصيل"
+        price = "" if is_free else f" {float(fee):g} د.ل"
+        return fee, f"{label} [{gender_label}] ({chosen_city} - {chosen_area}){price}"
 
     # مطابق لـ mergeStoreConfig: القيمة المحفوظة، وإلا cart.deliveryFee القديمة، وإلا الافتراضي
     legacy_fee = cart_cfg.get("deliveryFee")
@@ -290,11 +318,10 @@ def compute_delivery_fee(theme: Optional[dict], default_fee: Any = None, *, subt
     if outside_raw is None:
         outside_raw = legacy_fee
     outside_fee = _to_decimal(outside_raw, DEFAULT_OUTSIDE_CITY_FEE)
-    free_threshold = _to_decimal(checkout_cfg.get("freeDeliveryThreshold"), Decimal("0.00"))
     home_city = str(checkout_cfg.get("homeCity") or DEFAULT_HOME_CITY).strip()
     chosen_city = (city or home_city).strip()
 
-    if free_threshold > 0 and subtotal >= free_threshold:
+    if is_free:
         return Decimal("0.00"), f"توصيل مجاني ({chosen_city})"
     fee = inside_fee if chosen_city == home_city else outside_fee
     return fee, f"توصيل: {chosen_city} ({float(fee):g} د.ل)"

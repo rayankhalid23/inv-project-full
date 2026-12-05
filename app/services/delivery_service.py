@@ -113,6 +113,9 @@ def _serialize_driver_order(order: Order) -> dict:
         "delivery_completed_at": order.delivery_completed_at.isoformat() if order.delivery_completed_at else None,
         "customer_latitude": float(order.customer_latitude) if order.customer_latitude is not None else None,
         "customer_longitude": float(order.customer_longitude) if order.customer_longitude is not None else None,
+        "delivery_gender": getattr(order, "delivery_gender", None),
+        "customer_city": getattr(order, "customer_city", None),
+        "customer_area": getattr(order, "customer_area", None),
         "order_kind": order_kind,
         "is_return_exchange": order_kind in ("return", "exchange", "mixed"),
         "parent_order_id": order.parent_order_id,
@@ -842,6 +845,7 @@ def create_sales_return_exchange_logic(
             delivery_info=delivery_info,
             delivery_picked_up_at=picked_up_at,
             customer_latitude=parent_order.customer_latitude,
+            delivery_gender=getattr(parent_order, "delivery_gender", None),
             customer_longitude=parent_order.customer_longitude,
         )
         db.add(child_order)

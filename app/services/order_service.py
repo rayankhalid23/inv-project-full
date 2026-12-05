@@ -34,16 +34,22 @@ from bidi.algorithm import get_display
 from .audit_service import log_order_qr_scan, create_order_action_log, log_order_initialization
 from .inventory_movement_service import record_return_to_stock, record_damage_entry
 from app.crud.inventory_sync import sync_product_metrics
-from app.services.darb_assabil_service import darb_assabil_service
+from app.services.darb_assabil_service import darb_assabil_service, normalize_delivery_gender
 
 # استيراد الموديلات والسكيمات
 from app.models.order import Order, OrderItem, OrderAction
 from app.models.inventory import Product, ProductVariant
 from app.schemas.order_schema import OrderCreate, OrderUpdate, DeliveryAssignRequest, DarbShipmentCreateRequest
+from app.services.customer_validation import customer_name_error, clean_customer_name
 
 logger = logging.getLogger(__name__)
 
 def create_new_order_logic(db: Session, order_data: OrderCreate, user_id: int):
+    name_error = customer_name_error(order_data.customer_name)
+    if name_error:
+        raise HTTPException(status_code=422, detail=name_error)
+    order_data.customer_name = clean_customer_name(order_data.customer_name)
+
     if not order_data.items:
         raise HTTPException(status_code=400, detail="قائمة الطلب فارغة")
 
@@ -166,6 +172,8 @@ def create_new_order_logic(db: Session, order_data: OrderCreate, user_id: int):
             gender_txt = f"[{order_data.delivery_gender}] " if order_data.delivery_gender else ""
             new_order.delivery_info = f"درب السبيل {gender_txt}({delivery_city} - {delivery_area})".strip()
             new_order.shipping_provider = "darb_assabil"
+        if order_data.delivery_gender:
+            new_order.delivery_gender = normalize_delivery_gender(order_data.delivery_gender)
 
         log_order_initialization(
             db=db,
@@ -662,6 +670,8 @@ def create_darb_shipment_for_order_logic(db: Session, order_id: int, shipment_da
         order.shipping_provider = "darb_assabil"
         order.tracking_number = shipment_res.get("tracking_number")
         order.shipment_id = shipment_res.get("shipment_id")
+        if shipment_data.delivery_gender:
+            order.delivery_gender = normalize_delivery_gender(shipment_data.delivery_gender)
         gender_desc = f" ({shipment_data.delivery_gender})" if shipment_data.delivery_gender else ""
         order.delivery_info = f"درب السبيل{gender_desc} (تتبع: {order.tracking_number})" if order.tracking_number else f"شركة درب السبيل{gender_desc}"
         order.status = "shipped"
@@ -1549,6 +1559,9 @@ def get_order_full_details_logic(db: Session, order_id: int):
             "address": order.address,
             "city": getattr(order, "customer_city", None),
             "area": getattr(order, "customer_area", None),
+            "latitude": float(order.customer_latitude) if order.customer_latitude is not None else None,
+            "longitude": float(order.customer_longitude) if order.customer_longitude is not None else None,
+            "delivery_gender": getattr(order, "delivery_gender", None),
             "source": order.social_media_source,
             "notes": order.notes
         },
