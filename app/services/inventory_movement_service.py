@@ -946,7 +946,8 @@ def delete_movement_service(db: Session, movement_id: int, user_id: int):
     variant = db.query(ProductVariant).filter(ProductVariant.id == movement.variant_id).with_for_update().first()
     if variant:
         # عكس تأثير الحركة بالمخزن
-        variant.quantity_available = max(0, variant.quantity_available - movement.quantity_change)
+        actual_change = int(movement.quantity_after or 0) - int(movement.quantity_before or 0)
+        variant.quantity_available = max(0, int(variant.quantity_available or 0) - actual_change)
         db.add(variant)
         db.flush()
         sync_product_metrics(db, variant.product_id)
@@ -1029,8 +1030,11 @@ def check_stock_integrity(db: Session, variant_id: int):
     if not variant:
         raise HTTPException(status_code=404, detail="المتغير غير موجود")
         
-    calculated_stock = db.query(func.sum(InventoryMovement.quantity_change))\
-        .filter(InventoryMovement.variant_id == variant_id).scalar() or 0
+    # التغير الفعلي لكل حركة = (بعد - قبل): صحيح مهما كانت إشارة quantity_change المسجلة
+    # (البيع يُسجَّل بالموجب في أجزاء من النظام وبالسالب في أخرى)
+    calculated_stock = db.query(
+        func.sum(InventoryMovement.quantity_after - InventoryMovement.quantity_before)
+    ).filter(InventoryMovement.variant_id == variant_id).scalar() or 0
     
     current_stock = variant.quantity_available or 0
     is_match = (current_stock == calculated_stock)

@@ -118,8 +118,7 @@ def update(
     catalog_id: int,
     name: str = Body(..., embed=True),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_active_user)
-    
+    current_user: User = Depends(RoleChecker([1, 2]))
 ):
     return crud_catalog.update_catalog(
         db=db, 

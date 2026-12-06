@@ -68,7 +68,16 @@ async def lifespan(app: FastAPI):
     logging.info("Shutting down Bellagio System...")
 
 # 4. إنشاء التطبيق (يجب أن يكون قبل الـ Middleware والـ Routers)
-app = FastAPI(title="Bellagio Inventory System", version="1.1.0", lifespan=lifespan)
+# توثيق الـ API (/docs, /openapi.json) يكشف خريطة كل النقاط: مغلق افتراضياً، يُفتح محلياً بـ ENABLE_API_DOCS=1
+_API_DOCS = os.getenv("ENABLE_API_DOCS", "0") == "1"
+app = FastAPI(
+    title="Bellagio Inventory System",
+    version="1.1.0",
+    lifespan=lifespan,
+    docs_url="/docs" if _API_DOCS else None,
+    redoc_url="/redoc" if _API_DOCS else None,
+    openapi_url="/openapi.json" if _API_DOCS else None,
+)
 
 # 5. ضغط الاستجابات تلقائياً (GZip) — يُقلل حجم JSON بـ 60-80% على النت البطيء
 app.add_middleware(GZipMiddleware, minimum_size=500)

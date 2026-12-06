@@ -168,7 +168,10 @@ def read_user_details(
     """
     عرض بيانات الموظف الأساسية فقط:
     الاسم، الهاتف، التاريخ، الرتبة، والحالة.
+    كل موظف يرى بياناته فقط؛ المدير والمشرف يريان الجميع.
     """
+    if current_user.role_id not in (1, 2) and current_user.id != user_id:
+        raise HTTPException(status_code=403, detail="لا تملك صلاحية عرض بيانات موظف آخر")
     return get_employee_info(db, user_id=user_id)
 
 

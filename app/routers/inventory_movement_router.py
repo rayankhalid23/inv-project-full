@@ -7,7 +7,7 @@ from app.core.database import SessionLocal
 
 from app.core.database import init_db
 from app.core.database import get_db
-from app.core.deps import get_current_active_user
+from app.core.deps import get_current_active_user, require_manager
 from app.services import inventory_movement_service as service
 
 from app.models.user import User
@@ -290,7 +290,7 @@ def read_inventory_ledger(
 def clear_returns(
     variant_id: Optional[int] = Query(None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_active_user)
+    current_user: User = Depends(require_manager)
 ):
     from app.services.inventory_movement_service import clear_returns_service
     return clear_returns_service(db=db, variant_id=variant_id, user_id=current_user.id)
@@ -299,7 +299,7 @@ def clear_returns(
 def clear_damages(
     variant_id: Optional[int] = Query(None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_active_user)
+    current_user: User = Depends(require_manager)
 ):
     from app.services.inventory_movement_service import clear_damages_service
     return clear_damages_service(db=db, variant_id=variant_id, user_id=current_user.id)
@@ -308,7 +308,7 @@ def clear_damages(
 def delete_movement(
     movement_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_active_user)
+    current_user: User = Depends(require_manager)
 ):
     from app.services.inventory_movement_service import delete_movement_service
     return delete_movement_service(db=db, movement_id=movement_id, user_id=current_user.id)

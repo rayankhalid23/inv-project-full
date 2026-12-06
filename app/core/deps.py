@@ -74,6 +74,14 @@ class RoleChecker:
         return current_user
 
 
+# الرتب: 1 مدير عام، 2 مشرف، 3 موظف، 4 موظف توصيل
+MANAGER_ROLES = [1, 2]
+STAFF_ROLES = [1, 2, 3]
+# موظف التوصيل لا يصل إلا لمسارات التوصيل الخاصة به
+require_staff = RoleChecker(STAFF_ROLES)
+require_manager = RoleChecker(MANAGER_ROLES)
+
+
 from fastapi import Depends, HTTPException, status
 from app.models import User
 

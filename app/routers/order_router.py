@@ -7,7 +7,7 @@ import json
 
 # الاتصال بقاعدة البيانات والإعدادات الأساسية
 from app.core.database import get_db, SessionLocal
-from app.core.deps import get_current_user, get_current_active_user, RoleChecker
+from app.core.deps import get_current_user, get_current_active_user, RoleChecker, require_staff
 from app.core.websocket_manager import manager, ConnectionManager
 
 # الموديلات والسكيمات
@@ -61,19 +61,19 @@ router = APIRouter(tags=["Orders"])
 
 # ==================== مسارات الربط مع شركة درب السبيل ==================== #
 
-@router.get("/shipping/darb-assabil/services")
+@router.get("/shipping/darb-assabil/services", dependencies=[Depends(require_staff)])
 def get_darb_assabil_services(current_user: User = Depends(get_current_user)):
     """جلب قائمة باقات الخدمة المتاحة من شركة درب السبيل"""
     return darb_assabil_service.get_services()
 
 
-@router.get("/shipping/darb-assabil/cities")
+@router.get("/shipping/darb-assabil/cities", dependencies=[Depends(require_staff)])
 def get_darb_assabil_cities(current_user: User = Depends(get_current_user)):
     """جلب قائمة المدن من درب السبيل"""
     return darb_assabil_service.get_cities()
 
 
-@router.get("/shipping/darb-assabil/areas")
+@router.get("/shipping/darb-assabil/areas", dependencies=[Depends(require_staff)])
 def get_darb_assabil_areas(
     city: Optional[str] = None,
     city_id: Optional[str] = None,
@@ -83,13 +83,13 @@ def get_darb_assabil_areas(
     return darb_assabil_service.get_areas(city=city, city_id=city_id)
 
 
-@router.get("/shipping/darb-assabil/cities-areas")
+@router.get("/shipping/darb-assabil/cities-areas", dependencies=[Depends(require_staff)])
 def get_darb_assabil_cities_and_areas(current_user: User = Depends(get_current_user)):
     """جلب قائمة المدن والمناطق المدعومة للتوصيل مع درب السبيل"""
     return darb_assabil_service.get_cities_and_areas()
 
 
-@router.post("/{order_id}/shipping/darb-assabil/create-shipment")
+@router.post("/{order_id}/shipping/darb-assabil/create-shipment", dependencies=[Depends(require_staff)])
 def create_darb_assabil_shipment(
     order_id: int,
     shipment_data: DarbShipmentCreateRequest,
@@ -111,7 +111,7 @@ async def broadcast_inventory_update(db_session_factory, manager):
         print(f"WS Notify Error: {e}")
 
 
-@router.post("/create", response_model=OrderResponse)
+@router.post("/create", dependencies=[Depends(require_staff)], response_model=OrderResponse)
 def create_order(
     order_in: OrderCreate,
     background_tasks: BackgroundTasks,
@@ -123,7 +123,7 @@ def create_order(
     return new_order
 
 
-@router.post("/quick-sale")
+@router.post("/quick-sale", dependencies=[Depends(require_staff)])
 def quick_sale(
     sale_in: QuickSaleRequest,
     background_tasks: BackgroundTasks,
@@ -138,7 +138,7 @@ def quick_sale(
 
 
 
-@router.get("/")
+@router.get("/", dependencies=[Depends(require_staff)])
 def read_orders(
     db: Session = Depends(get_db), 
     skip: int = 0, 
@@ -160,7 +160,7 @@ def read_orders(
     return orders
 
 
-@router.get("/summary-counts")
+@router.get("/summary-counts", dependencies=[Depends(require_staff)])
 def read_orders_summary_counts(
     db: Session = Depends(get_db),
     employee_id: Optional[int] = None,
@@ -174,7 +174,7 @@ def read_orders_summary_counts(
     )
 
 
-@router.post("/{order_id}/scan")
+@router.post("/{order_id}/scan", dependencies=[Depends(require_staff)])
 def scan_order_item(
     order_id: int,
     request: QRScanRequest,
@@ -187,7 +187,7 @@ def scan_order_item(
     return result
 
     
-@router.post("/return-item-by-qr")
+@router.post("/return-item-by-qr", dependencies=[Depends(require_staff)])
 def return_item(
     qr_code: str,
     background_tasks: BackgroundTasks, 
@@ -201,7 +201,7 @@ def return_item(
     return result
 
 
-@router.post("/mark-as-damaged")
+@router.post("/mark-as-damaged", dependencies=[Depends(require_staff)])
 def mark_damaged(
     qr_code: str,
     background_tasks: BackgroundTasks,
@@ -243,15 +243,25 @@ def mark_damaged(
     return result
 
 
+def _ensure_can_view_order(db: Session, order_id: int, user: User) -> None:
+    """الموظفون يرون كل الطلبات؛ موظف التوصيل يرى الطلبات المسندة إليه فقط."""
+    if user.role_id in (1, 2, 3):
+        return
+    assigned = db.query(Order.id).filter(Order.id == order_id, Order.delivery_employee_id == user.id).first()
+    if not assigned:
+        raise HTTPException(status_code=403, detail="لا تملك صلاحية عرض هذا الطلب")
+
+
 @router.get("/{order_id}/details")
-def get_order_details(order_id: int, db: Session = Depends(get_db)):
+def get_order_details(order_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    _ensure_can_view_order(db, order_id, current_user)
     details = get_order_full_details_logic(db, order_id)
     if not details:
         raise HTTPException(status_code=404, detail="الطلب غير موجود")
     return details
 
 
-@router.put("/{order_id}/update", response_model=OrderResponse)
+@router.put("/{order_id}/update", dependencies=[Depends(require_staff)], response_model=OrderResponse)
 def update_order(
     order_id: int, 
     order_in: OrderUpdate,
@@ -451,7 +461,7 @@ def settle_cash_custody(
     return res
 
 
-@router.delete("/{order_id}/delete")
+@router.delete("/{order_id}/delete", dependencies=[Depends(require_staff)])
 def delete_order(
     order_id: int, 
     background_tasks: BackgroundTasks,
@@ -480,7 +490,7 @@ async def websocket_endpoint(
         manager.disconnect(websocket, user_id)
    
 
-@router.get("/inventory-stats/test", tags=["Testing"])
+@router.get("/inventory-stats/test", dependencies=[Depends(require_staff)], tags=["Testing"])
 def test_inventory_stats(period: str = "all"):
     try:
         with SessionLocal() as db:
@@ -625,6 +635,7 @@ def purge_completed_orders(
 
 @router.get("/orders/{order_id}/invoice")
 def get_order_invoice(order_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    _ensure_can_view_order(db, order_id, current_user)
     order_data = get_order_full_details_logic(db, order_id)
     if not order_data:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -651,7 +662,7 @@ def get_order_invoice(order_id: int, db: Session = Depends(get_db), current_user
     )
 
 
-@router.get("/all-with-variants")
+@router.get("/all-with-variants", dependencies=[Depends(require_staff)])
 def get_all_products_with_variants(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
@@ -665,7 +676,7 @@ def get_all_products_with_variants(
     return result   
 
 
-@router.get("/inventory-analytics/top-bottom")
+@router.get("/inventory-analytics/top-bottom", dependencies=[Depends(require_staff)])
 def get_inventory_top_bottom_reports(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
@@ -679,7 +690,7 @@ def get_inventory_top_bottom_reports(
     return result
 
 
-@router.get("/test-orders-only")
+@router.get("/test-orders-only", dependencies=[Depends(require_staff)])
 def test_orders_only(db: Session = Depends(get_db)):
     try:
         from sqlalchemy import func, case, String

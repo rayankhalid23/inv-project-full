@@ -1066,25 +1066,47 @@ def create_public_return_exchange(
         inbound_sum += unit_p * qty
         inbound_rows.append((it, qty, unit_p))
 
-    outbound_rows = []
-    outbound_sum = Decimal("0.00")
+    # القطع البديلة تُحجز من المخزون مثل الطلب الجديد: نفس شروط الظهور في المتجر والتوفر،
+    # بقفل كل مقاس (بترتيب ثابت). كانت تُقبل بلا حجز فيُنتج إلغاؤها مخزوناً وهمياً.
+    qty_by_variant: Dict[int, int] = {}
     for e in exchange_in:
         try:
             vid = int(e.get("variant_id"))
             qty = int(e.get("quantity") or 0)
         except (TypeError, ValueError, AttributeError):
             vid, qty = 0, 0
-        var = (
-            db.query(ProductVariant)
-            .options(joinedload(ProductVariant.color).joinedload(ProductColor.product), joinedload(ProductVariant.size))
-            .filter(ProductVariant.id == vid, ProductVariant.deleted_at.is_(None))
-            .first()
-        ) if vid > 0 else None
-        prod = var.color.product if var and var.color else None
-        if not var or not prod or prod.deleted_at is not None:
+        if vid <= 0:
             raise HTTPException(status_code=400, detail="أحد المتغيرات البديلة غير متوفر حالياً في المتجر.")
         if qty <= 0:
             raise HTTPException(status_code=400, detail="كمية القطعة البديلة غير صالحة.")
+        qty_by_variant[vid] = qty_by_variant.get(vid, 0) + qty
+
+    outbound_rows = []
+    outbound_sum = Decimal("0.00")
+    for vid in sorted(qty_by_variant):
+        qty = qty_by_variant[vid]
+        var = (
+            db.query(ProductVariant)
+            .filter(ProductVariant.id == vid, ProductVariant.deleted_at.is_(None))
+            .with_for_update()
+            .first()
+        )
+        color = var.color if var else None
+        prod = color.product if color else None
+        catalog = prod.catalog if prod else None
+        if (
+            not var or not color or color.deleted_at is not None
+            or not prod or prod.deleted_at is not None or not bool(prod.show_in_store)
+            or not catalog or catalog.deleted_at is not None
+            or not bool(catalog.is_active) or not bool(catalog.show_in_store)
+        ):
+            raise HTTPException(status_code=400, detail="أحد المتغيرات البديلة غير متوفر حالياً في المتجر.")
+        available = int(var.quantity_available or 0)
+        if available < qty:
+            raise HTTPException(
+                status_code=409,
+                detail=f"الكمية المتوفرة من «{prod.name}» غير كافية للاستبدال — المتوفر: {available}",
+            )
         unit_p = Decimal(str(prod.selling_price or 0))
         outbound_sum += unit_p * qty
         outbound_rows.append((var, prod, qty, unit_p))
@@ -1124,9 +1146,25 @@ def create_public_return_exchange(
     db.add(req_order)
     db.flush()
 
+    acting_user_id = _storefront_acting_user_id(db) if outbound_rows else None
     for var, prod, qty, unit_p in outbound_rows:
         db.add(OrderItem(order_id=req_order.id, variant_id=var.id, product_id=prod.id, quantity=qty,
                          picked_quantity=0, price_at_order=unit_p, item_direction="outbound"))
+        q_before = int(var.quantity_available or 0)
+        var.quantity_available = q_before - qty
+        var.quantity_reserved = int(var.quantity_reserved or 0) + qty
+        if acting_user_id:
+            db.add(InventoryMovement(
+                variant_id=var.id,
+                product_id=prod.id,
+                user_id=acting_user_id,
+                movement_type="sale",
+                quantity_change=qty,
+                quantity_before=q_before,
+                quantity_after=int(var.quantity_available),
+                related_order_id=req_order.id,
+                notes=f"Order #{req_order.id} - Storefront exchange (Parent #{parent.id})",
+            ))
     for it, qty, unit_p in inbound_rows:
         db.add(OrderItem(order_id=req_order.id, variant_id=it.variant_id, product_id=it.product_id, quantity=qty,
                          picked_quantity=0, price_at_order=unit_p, item_direction="inbound_return"))
@@ -1141,6 +1179,10 @@ def create_public_return_exchange(
         action_url=f"/sales?order={req_order.id}",
         commit=False,
     )
+    if outbound_rows:
+        db.flush()
+        for pid in {prod.id for _v, prod, _q, _u in outbound_rows}:
+            sync_product_metrics(db, pid)
     db.commit()
     db.refresh(req_order)
     broadcast_live_event_sync("new_storefront_order", {"order_id": req_order.id, "order_source": "storefront"})

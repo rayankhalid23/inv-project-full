@@ -80,7 +80,8 @@ export default function StockMovementsPage() {
     in: 'وارد', out: 'صادر', sale: 'صادر',
     damage: 'تالف', adjustment: 'تعديل', return: 'إرجاع',
     initial_stock: 'وارد', add_stock: 'وارد',
-    manual_adjust: 'تعديل', clear_returns: 'مسح رواجع', clear_damages: 'مسح توالف'
+    manual_adjust: 'تعديل', clear_returns: 'مسح رواجع', clear_damages: 'مسح توالف',
+    order_cancel: 'إلغاء طلب', order_edit: 'تعديل طلب'
   };
   const periodToBackend = { 'اليوم': 'today', 'هذا الأسبوع': 'week', 'هذا الشهر': 'month' };
 

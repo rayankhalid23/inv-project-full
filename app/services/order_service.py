@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from fastapi.responses import StreamingResponse
 import asyncio
 from app.core.websocket_manager import manager, ConnectionManager
-from app.services.audit_service import create_system_audit_log
+from app.services.audit_service import create_system_audit_log, create_inventory_log
 from app.models.inventory import InventoryMovement, Product, ProductVariant, ProductColor, Size, Catalog
 from app.models.order import Order, OrderItem, OrderAction
 from app.models.user import User
@@ -52,6 +52,9 @@ def create_new_order_logic(db: Session, order_data: OrderCreate, user_id: int):
 
     if not order_data.items:
         raise HTTPException(status_code=400, detail="قائمة الطلب فارغة")
+    # كمية سالبة أو صفر كانت تزيد المخزون وتنتج طلباً بإجمالي سالب
+    if any(int(it.quantity or 0) <= 0 for it in order_data.items):
+        raise HTTPException(status_code=422, detail="كمية كل منتج يجب أن تكون 1 أو أكثر")
 
     try:
         total_order_price = Decimal('0.00')
@@ -824,16 +827,33 @@ def delete_order_logic(db: Session, order_id: int, user_id: int):
     try:
         affected_product_ids = set()
 
+        # طلبات الاستبدال القديمة من المتجر (قبل إصلاح الحجز) لم تُحجز قطعها البديلة؛
+        # إلغاؤها لا يُرجع شيئاً للمخزون وإلا نتج مخزون وهمي. نعرفها بغياب حركة الحجز.
+        unreserved_legacy_request = False
+        if db_order.parent_order_id and (db_order.order_source or "") == "storefront":
+            from app.models.inventory import InventoryMovement
+            unreserved_legacy_request = (
+                db.query(InventoryMovement.id)
+                .filter(InventoryMovement.related_order_id == db_order.id, InventoryMovement.movement_type == "sale")
+                .first()
+                is None
+            )
+
+        cancel_before = {}
         # 2. معالجة عناصر الطلب وعكس الكميات في المستودع (للقطع الصادرة فقط — القطع الراجعة inbound_return لم تُخصم من المخزن أصلاً!)
         for item in db_order.items:
             if item.deleted_at is not None:
                 continue
             if (item.item_direction or 'outbound') == 'inbound_return':
                 continue
+            if unreserved_legacy_request:
+                continue
             variant = db.query(ProductVariant).filter(
                 ProductVariant.id == item.variant_id
             ).with_for_update().first()
 
+            if variant is not None and variant.id not in cancel_before:
+                cancel_before[variant.id] = (variant, int(variant.quantity_available or 0))
             if variant:
                 # الاحتفاظ بمعرف المنتج الأب لمزامنة المؤشرات الكلية لاحقاً
                 if variant.color:
@@ -848,6 +868,9 @@ def delete_order_logic(db: Session, order_id: int, user_id: int):
                     variant.quantity_reserved = max(0, (variant.quantity_reserved or 0) - item.quantity)
 
                 db.add(variant)
+
+        _log_available_changes(db, cancel_before, user_id, order_id, "order_cancel",
+                               f"إلغاء الطلب #{order_id} وإعادة الكمية للمخزن")
 
         # 3. تنفيذ الحذف الناعم (Soft Delete) للطلب وعناصره
         now = datetime.now()
@@ -944,7 +967,31 @@ def _update_basic_info(db_order: Order, update_data: Dict):
         db_order.customer_phones = phones_val    
 
 
-def _apply_inventory_delta(db: Session, db_order: Order, new_items: List[Dict]):
+def _log_available_changes(db: Session, variants_before: Dict, user_id: Optional[int], order_id: int,
+                           movement_type: str, notes: str) -> None:
+    """تسجيل أي تغيّر في المتاح كحركة مخزن، حتى يطابق سجل الحركات المخزون الفعلي."""
+    if not user_id:
+        return
+    for variant, q_before in variants_before.values():
+        q_after = int(variant.quantity_available or 0)
+        if q_after == q_before:
+            continue
+        create_inventory_log(
+            db=db,
+            variant_id=variant.id,
+            product_id=variant.color.product_id if variant.color else None,
+            user_id=user_id,
+            movement_type=movement_type,
+            quantity_change=q_after - q_before,
+            quantity_before=q_before,
+            quantity_after=q_after,
+            related_order_id=order_id,
+            notes=notes,
+        )
+
+
+def _apply_inventory_delta(db: Session, db_order: Order, new_items: List[Dict], user_id: Optional[int] = None):
+    variants_before = {}
     current_items = {item.variant_id: item for item in db_order.items if item.deleted_at is None}
     new_items_dict = {item['variant_id']: item for item in new_items if item['quantity'] > 0}
     to_be_removed_ids = [item['variant_id'] for item in new_items if item['quantity'] <= 0]
@@ -956,6 +1003,8 @@ def _apply_inventory_delta(db: Session, db_order: Order, new_items: List[Dict]):
     # 1. معالجة المحذوف والمعدل
     for v_id, db_item in current_items.items():
         variant = db.query(ProductVariant).filter(ProductVariant.id == v_id).with_for_update().first()
+        if variant is not None and variant.id not in variants_before:
+            variants_before[variant.id] = (variant, int(variant.quantity_available or 0))
         if not variant:
             continue
             
@@ -992,6 +1041,8 @@ def _apply_inventory_delta(db: Session, db_order: Order, new_items: List[Dict]):
     # 2. معالجة المضاف الجديد
     for v_id, item_data in new_items_dict.items():
         variant = db.query(ProductVariant).filter(ProductVariant.id == v_id).with_for_update().first()
+        if variant is not None and variant.id not in variants_before:
+            variants_before[variant.id] = (variant, int(variant.quantity_available or 0))
         if not variant or variant.quantity_available < item_data['quantity']:
             raise HTTPException(status_code=400, detail=f"المخزون غير كافٍ للمنتج {v_id}")
         
@@ -1017,7 +1068,9 @@ def _apply_inventory_delta(db: Session, db_order: Order, new_items: List[Dict]):
         total_price += (product_price * Decimal(str(item_data['quantity'])))
         items_changed = True
 
-    db.flush() 
+    _log_available_changes(db, variants_before, user_id, db_order.id, "order_edit",
+                           f"تعديل منتجات الطلب #{db_order.id}")
+    db.flush()
 
     for p_id in affected_product_ids:
         sync_product_metrics(db, p_id)
@@ -1128,7 +1181,7 @@ def update_order_master_logic(db: Session, order_id: int, update_data: Dict, use
             db_order.status = update_data['status']
 
         if 'items' in update_data:
-            new_total, changed = _apply_inventory_delta(db, db_order, update_data['items'])
+            new_total, changed = _apply_inventory_delta(db, db_order, update_data['items'], user_id)
             db_order.total_price = new_total
             
             # إجبار تحديث كائنات OrderItem داخل db_order.items
