@@ -716,7 +716,12 @@ def create_sales_return_exchange_logic(
     if not payload.return_items:
         raise HTTPException(status_code=400, detail="يرجى تحديد قطعة واحدة على الأقل للإرجاع من الطلب الأصلي")
 
-    if mode in ("exchange", "mixed") and not payload.exchange_items:
+    has_outbound = any((x.quantity or 0) > 0 for x in payload.exchange_items)
+    # طلب «رواجع» أضيف له منتج جديد يصبح متداخلاً: فيه قطع صادرة تحتاج حجزاً وتجهيزاً من المخزن
+    if mode == "return" and has_outbound:
+        mode = "mixed"
+
+    if mode in ("exchange", "mixed") and not has_outbound:
         raise HTTPException(status_code=400, detail="يرجى اختيار قطعة بديلة واحدة على الأقل للاستبدال")
 
     parent_order = (
@@ -851,11 +856,11 @@ def create_sales_return_exchange_logic(
                         variant_id=variant.id,
                         product_id=product.id,
                         user_id=current_user.id,
-                        quantity_change=ex_inp.quantity,
+                        quantity_change=-ex_inp.quantity,  # بالسالب مثل الطلب الجديد: يخصم من المتاح
                         quantity_before=q_before,
                         quantity_after=q_after,
                         movement_type="sale",
-                        notes="حجز قطعة بديلة لطلب استبدال",
+                        notes="حجز منتج إضافي" if ex_inp.is_addition else "حجز قطعة بديلة لطلب استبدال",
                     )
                 )
 
@@ -917,7 +922,8 @@ def create_sales_return_exchange_logic(
 
         for mov in movements_to_add:
             mov.related_order_id = child_order.id
-            mov.notes = f"Order #{child_order.id} - {mode_label} (Parent #{parent_order.id})"
+            extra = " - منتج إضافي" if mov.notes == "حجز منتج إضافي" else ""
+            mov.notes = f"Order #{child_order.id} - {mode_label}{extra} (Parent #{parent_order.id})"
             db.add(mov)
 
         action_details = {
@@ -926,6 +932,7 @@ def create_sales_return_exchange_logic(
             "child_order_id": child_order.id,
             "outbound_sum": float(outbound_sum),
             "inbound_sum": float(inbound_sum),
+            "added_items": sum(1 for x in payload.exchange_items if x.is_addition and (x.quantity or 0) > 0),
             "delivery_fee": float(delivery_fee),
             "net_total": float(net_total),
             "assign_driver_id": assigned_driver.id if assigned_driver else None,

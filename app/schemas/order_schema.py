@@ -86,6 +86,8 @@ class SalesExchangeItemInput(BaseModel):
     quantity: int
     allow_inspection: bool = False
     allow_try_on: bool = False
+    # True = منتج إضافي جديد للزبون (ليس بديلاً لقطعة راجعة)
+    is_addition: bool = False
 
 
 class SalesReturnExchangeCreate(BaseModel):

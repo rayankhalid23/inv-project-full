@@ -213,3 +213,80 @@ def test_pwa_handoff_and_visibility(storefront_env):
 
     pub_after = storefront_router.get_public_storefront("bellagio", db=db)
     assert len(pub_after["products"]) == 0
+
+
+def _wa_social(theme):
+    return [s for s in theme["footer"]["socials"] if s["id"] == "soc-wa"]
+
+
+def test_whatsapp_field_reaches_storefront_and_survives_builder_save(storefront_env):
+    """رقم الواتساب من خانته فقط: يصل للمتجر العام، لا يدخل أرقام التواصل، ولا يمسحه حفظ المصمم."""
+    db, admin = storefront_env["db"], storefront_env["admin"]
+    storefront_router.update_store_settings(
+        payload={
+            "store_name": "بيلاجو",
+            "whatsapp_number": "0925550000",
+            "phones": [{"id": "ph-1", "number": "0911112222", "label": "المبيعات"}],
+            # الواجهة ترسل soc-wa مكرراً ضمن socials
+            "socials": [
+                {"id": "soc-wa", "label": "واتساب", "handle": "", "enabled": False},
+                {"id": "soc-wa", "label": "واتساب", "handle": "0925550000", "enabled": True},
+            ],
+        },
+        db=db,
+        current_user=admin,
+    )
+
+    # نسخة قديمة من المصمم: بلا واتساب وبرقم تواصل مختلف
+    storefront_router.update_my_storefront_config(
+        payload={
+            "store_theme": {
+                "footer": {
+                    "template": 2,
+                    "phones": [{"id": "ph-1", "number": "0999999999", "label": ""}],
+                    "socials": [{"id": "soc-wa", "label": "واتساب", "handle": "", "enabled": False}],
+                },
+            }
+        },
+        db=db,
+        current_user=admin,
+    )
+
+    pub = storefront_router.get_public_storefront(store_identifier="bellagio", db=db)
+    theme = pub["store"]["store_theme"]
+    wa = _wa_social(theme)
+    assert len(wa) == 1 and wa[0]["handle"] == "0925550000" and wa[0]["enabled"] is True
+    assert [p["number"] for p in theme["footer"]["phones"]] == ["0911112222"]
+    assert theme["footer"]["template"] == 2  # التصميم نفسه يُحفظ
+    assert pub["store"]["phone_primary"] == "0911112222"
+
+    mine = storefront_router.get_my_storefront_config(db=db, current_user=admin)
+    assert _wa_social(mine["store_theme"])[0]["handle"] == "0925550000"
+
+    settings = storefront_router.get_store_settings(db=db, current_user=admin)["store"]
+    assert settings["whatsapp_number"] == "0925550000"
+    assert all(p["number"] != "0925550000" for p in settings["phones"])
+
+
+def test_clearing_whatsapp_disables_it_on_storefront(storefront_env):
+    db, admin = storefront_env["db"], storefront_env["admin"]
+    storefront_router.update_store_settings(
+        payload={"store_name": "بيلاجو", "whatsapp_number": "0925550000"}, db=db, current_user=admin
+    )
+    storefront_router.update_store_settings(
+        payload={"store_name": "بيلاجو", "whatsapp_number": ""}, db=db, current_user=admin
+    )
+    theme = storefront_router.get_public_storefront(store_identifier="bellagio", db=db)["store"]["store_theme"]
+    wa = _wa_social(theme)
+    assert wa[0]["handle"] == "" and wa[0]["enabled"] is False
+
+
+def test_builder_fills_contact_data_only_when_settings_never_saved(storefront_env):
+    db, admin = storefront_env["db"], storefront_env["admin"]
+    storefront_router.update_my_storefront_config(
+        payload={"store_theme": {"footer": {"phones": [{"id": "ph-1", "number": "0913334444", "label": ""}]}}},
+        db=db,
+        current_user=admin,
+    )
+    settings = storefront_router.get_store_settings(db=db, current_user=admin)["store"]
+    assert [p["number"] for p in settings["phones"]] == ["0913334444"]

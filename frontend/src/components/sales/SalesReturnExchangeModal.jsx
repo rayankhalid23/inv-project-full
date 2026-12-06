@@ -46,6 +46,9 @@ export default function SalesReturnExchangeModal({
   const [pickerSearch, setPickerSearch] = useState('');
   const [expandedProdIds, setExpandedProdIds] = useState({});
 
+  // منتجات إضافية جديدة للزبون (ليست بديلاً لقطعة راجعة) — تُحجز من المخزون عند التأكيد
+  const [extraItems, setExtraItems] = useState([]);
+
   // ملاحظات
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -93,6 +96,7 @@ export default function SalesReturnExchangeModal({
     if (!isOpen) return;
     setMode('exchange');
     setNotes('');
+    setExtraItems([]);
     setLookupQuery('');
     setLookupResults([]);
     setSwapTarget(null);
@@ -233,8 +237,62 @@ export default function SalesReturnExchangeModal({
     setPickerRowItem(item);
   };
 
+  const openExtraPicker = async () => {
+    await ensureProductsLoaded();
+    setPickerSearch('');
+    setExpandedProdIds({});
+    setPickerRowItem({ __extra: true });
+  };
+
+  const addExtraVariant = (product, colorObj, variantObj) => {
+    const avail = Number(variantObj.quantity_available || 0);
+    setExtraItems((prev) => {
+      const existing = prev.find((x) => Number(x.variant_id) === Number(variantObj.id));
+      if (existing) {
+        if (existing.qty >= avail) {
+          toast.error('لا توجد كمية إضافية متاحة من هذا المقاس');
+          return prev;
+        }
+        return prev.map((x) => (x === existing ? { ...x, qty: x.qty + 1 } : x));
+      }
+      return [
+        ...prev,
+        {
+          variant_id: variantObj.id,
+          product_id: product.id,
+          product_name: product.name,
+          color_name: colorObj.color_name,
+          size_name: variantObj.size_name,
+          price: Number(product.price || 0),
+          image: colorObj.color_image || product.image || null,
+          quantity_available: avail,
+          qty: 1,
+        },
+      ];
+    });
+    setPickerRowItem(null);
+  };
+
+  const updateExtraQty = (variantId, delta) => {
+    setExtraItems((prev) =>
+      prev.map((x) =>
+        Number(x.variant_id) === Number(variantId)
+          ? { ...x, qty: Math.max(1, Math.min(Number(x.quantity_available || 1), x.qty + delta)) }
+          : x
+      )
+    );
+  };
+
+  const removeExtra = (variantId) => {
+    setExtraItems((prev) => prev.filter((x) => Number(x.variant_id) !== Number(variantId)));
+  };
+
   const pickReplacementVariant = (product, colorObj, variantObj) => {
     if (!pickerRowItem) return;
+    if (pickerRowItem.__extra) {
+      addExtraVariant(product, colorObj, variantObj);
+      return;
+    }
     setRowStates((prev) => ({
       ...prev,
       [pickerRowItem.id]: {
@@ -291,14 +349,28 @@ export default function SalesReturnExchangeModal({
   };
 
   // تصفية المنتجات في نافذة اختيار البديل (بالاسم أو الكود)
+  // البحث بالاسم أو كود المنتج أو كود القطعة (SKU/QR)، والمتوفر أولاً
   const filteredPickerProducts = useMemo(() => {
     const q = pickerSearch.trim().toLowerCase();
-    if (!q) return productsCatalog;
-    return productsCatalog.filter((p) => {
-      const nameMatch = (p.name || '').toLowerCase().includes(q);
-      const codeMatch = (p.code || '').toLowerCase().includes(q);
-      return nameMatch || codeMatch;
-    });
+    const stockOf = (p) =>
+      (p.colors || []).reduce(
+        (s, c) => s + (c.variants || []).reduce((vs, v) => vs + Number(v.quantity_available || 0), 0),
+        0
+      );
+    const list = !q
+      ? productsCatalog
+      : productsCatalog.filter((p) => {
+          if ((p.name || '').toLowerCase().includes(q)) return true;
+          if ((p.code || '').toLowerCase().includes(q)) return true;
+          return (p.colors || []).some((c) =>
+            (c.variants || []).some(
+              (v) =>
+                String(v.sku || '').toLowerCase().includes(q) ||
+                String(v.qr_code || '').toLowerCase() === q
+            )
+          );
+        });
+    return [...list].sort((a, b) => (stockOf(b) > 0) - (stockOf(a) > 0));
   }, [productsCatalog, pickerSearch]);
 
   const eligibleParentItems = useMemo(
@@ -329,14 +401,22 @@ export default function SalesReturnExchangeModal({
       }
     });
 
+    let extraSum = 0;
+    extraItems.forEach((x) => {
+      extraSum += Number(x.price || 0) * Number(x.qty || 1);
+    });
+    outboundSum += extraSum;
+
     return {
+      extraSum,
+      extraCount: extraItems.length,
       inboundSum,
       outboundSum,
       net: outboundSum - inboundSum,
       returnCount,
       exchangeCount,
     };
-  }, [eligibleParentItems, rowStates]);
+  }, [eligibleParentItems, rowStates, extraItems]);
 
   const handleSubmit = async () => {
     if (!parentOrder) return;
@@ -362,15 +442,26 @@ export default function SalesReturnExchangeModal({
       }
     });
 
+    extraItems.forEach((x) => {
+      exchangeItemsPayload.push({
+        variant_id: x.variant_id,
+        quantity: Number(x.qty || 1),
+        allow_inspection: false,
+        allow_try_on: false,
+        is_addition: true,
+      });
+    });
+
     if (returnItemsPayload.length === 0) {
       toast.error(mode === 'return' ? 'يرجى تحديد منتج واحد على الأقل للإرجاع' : 'يرجى تحديد منتج واحد على الأقل للاستبدال أو الإرجاع');
       return;
     }
 
     // تحديد نوع الطلب الفعلي بدقة
+    // أي قطعة صادرة (بديل أو منتج إضافي) مع راجع مباشر => متداخل
     let effectiveMode = mode;
     if (exchangeItemsPayload.length === 0) effectiveMode = 'return';
-    else if (financialSummary.returnCount > 0 && financialSummary.exchangeCount > 0) effectiveMode = 'mixed';
+    else if (financialSummary.returnCount > 0) effectiveMode = 'mixed';
     else effectiveMode = 'exchange';
 
     setSubmitting(true);
@@ -401,6 +492,72 @@ export default function SalesReturnExchangeModal({
     if (diff < 0) return <span className="font-mono tabular-nums font-black text-rose-600" dir="ltr">-{formatMoney(Math.abs(diff))} د.ل</span>;
     return <span className="font-mono tabular-nums font-bold text-slate-500" dir="ltr">0 د.ل</span>;
   };
+
+  // قسم «منتجات إضافية» — نفس شكل سطر البديل، يظهر في كل الأوضاع
+  const renderExtrasSection = () => (
+    <div className="space-y-2" data-testid="extra-items-section">
+      {extraItems.length > 0 && (
+        <div className="text-[11px] font-black text-slate-500">منتجات إضافية (جديدة للزبون):</div>
+      )}
+      {extraItems.map((x) => (
+        <div
+          key={x.variant_id}
+          className="flex items-center justify-between gap-2 p-2 rounded-xl bg-sky-50/70 border border-sky-200"
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            {x.image ? (
+              <img src={resolveMediaUrl(x.image)} alt="" className="w-9 h-9 rounded-lg object-cover border border-sky-200 shrink-0" />
+            ) : (
+              <div className="w-9 h-9 rounded-lg bg-white flex items-center justify-center text-slate-400 border border-sky-200 shrink-0">
+                <Package className="w-4 h-4" />
+              </div>
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] font-black text-slate-900 truncate">{x.product_name}</span>
+                <span className="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-700 font-black text-[9px] shrink-0">جديد</span>
+              </div>
+              <div className="text-[10px] font-bold text-slate-600 truncate">
+                {[x.color_name, x.size_name].filter(Boolean).join(' • ')} ·{' '}
+                <span className="font-mono text-sky-700" dir="ltr">{formatMoney(x.price)} د.ل</span>
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center rounded-lg border border-slate-200 bg-white">
+              <button type="button" onClick={() => updateExtraQty(x.variant_id, 1)} className="no-tap-target w-6 h-6 flex items-center justify-center text-slate-600" aria-label="زيادة">
+                <Plus className="w-3 h-3" />
+              </button>
+              <span className="w-5 text-center text-[11px] font-black tabular-nums">{x.qty}</span>
+              <button type="button" onClick={() => updateExtraQty(x.variant_id, -1)} className="no-tap-target w-6 h-6 flex items-center justify-center text-slate-600" aria-label="إنقاص">
+                <Minus className="w-3 h-3" />
+              </button>
+            </div>
+            <div className="text-xs">{renderDiffText(Number(x.price || 0) * Number(x.qty || 1))}</div>
+            <button
+              type="button"
+              onClick={() => removeExtra(x.variant_id)}
+              className="no-tap-target w-6 h-6 rounded-md bg-white border border-slate-200 hover:bg-rose-600 hover:text-white hover:border-rose-600 text-slate-500 flex items-center justify-center transition-colors"
+              title="إزالة المنتج الإضافي"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      ))}
+      <button
+        type="button"
+        onClick={openExtraPicker}
+        className="no-tap-target w-full h-9 px-3 rounded-xl border border-dashed border-sky-300 hover:border-[#800000] hover:bg-[#800000]/5 text-sky-700 hover:text-[#800000] inline-flex items-center justify-center gap-1.5 transition-all text-xs font-extrabold"
+      >
+        <Plus className="w-3.5 h-3.5" />
+        <span>إضافة منتج جديد للطلبية</span>
+      </button>
+    </div>
+  );
+
+  const netLabel = (net) =>
+    net > 0 ? 'الإجمالي — العميل يدفع زيادة:' : net < 0 ? 'الإجمالي — المتجر يردّ للعميل:' : 'الإجمالي — تبديل متساوي:';
 
   return (
     <div
@@ -635,18 +792,22 @@ export default function SalesReturnExchangeModal({
                     })}
                   </div>
 
+                  {renderExtrasSection()}
+
                   {/* سطر الإجمالي للرواجع */}
                   <div className={`p-3 rounded-xl border flex items-center justify-between ${
                     financialSummary.net < 0
                       ? 'bg-rose-50/70 border-rose-200 text-rose-700'
+                      : financialSummary.net > 0
+                      ? 'bg-emerald-50/70 border-emerald-200 text-emerald-700'
                       : 'bg-slate-50 border-slate-200 text-slate-600'
                   }`}>
                     <span className="text-xs font-black">
-                      {financialSummary.net < 0 ? 'الإجمالي — المتجر يردّ للعميل:' : 'لم يتم تحديد أي منتج للإرجاع'}
+                      {financialSummary.returnCount === 0 && financialSummary.extraCount === 0
+                        ? 'لم يتم تحديد أي منتج للإرجاع'
+                        : netLabel(financialSummary.net)}
                     </span>
-                    <span className="font-mono tabular-nums text-base font-black" dir="ltr">
-                      {financialSummary.net < 0 ? `-${formatMoney(Math.abs(financialSummary.net))} د.ل` : '0 د.ل'}
-                    </span>
+                    <span className="text-base">{renderDiffText(financialSummary.net)}</span>
                   </div>
                 </div>
               )}
@@ -803,6 +964,8 @@ export default function SalesReturnExchangeModal({
                         </div>
                       );
                     })}
+
+                    {renderExtrasSection()}
 
                     {/* سطر الإجمالي للهاتف */}
                     <div className={`p-3 rounded-xl border flex items-center justify-between ${
@@ -971,6 +1134,47 @@ export default function SalesReturnExchangeModal({
                             </tr>
                           );
                         })}
+                        {extraItems.map((x) => (
+                          <tr key={`extra-${x.variant_id}`} className="bg-sky-50/40">
+                            <td className="p-2 align-middle">
+                              <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-700 font-black text-[10px]">منتج إضافي جديد</span>
+                            </td>
+                            <td className="p-2 align-middle">
+                              <div className="flex items-center gap-1.5 p-1.5 rounded-lg bg-sky-50 border border-sky-200">
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-[11px] font-black text-slate-900 truncate leading-tight">{x.product_name}</div>
+                                  <div className="text-[10px] font-bold text-slate-600 truncate">
+                                    {[x.color_name, x.size_name].filter(Boolean).join('•')} ·{' '}
+                                    <span className="font-mono text-sky-700" dir="ltr">{formatMoney(x.price)}</span>
+                                  </div>
+                                </div>
+                                <div className="flex items-center rounded-md border border-slate-200 bg-white shrink-0">
+                                  <button type="button" onClick={() => updateExtraQty(x.variant_id, 1)} className="no-tap-target w-5 h-5 flex items-center justify-center" aria-label="زيادة"><Plus className="w-3 h-3" /></button>
+                                  <span className="w-4 text-center text-[11px] font-black tabular-nums">{x.qty}</span>
+                                  <button type="button" onClick={() => updateExtraQty(x.variant_id, -1)} className="no-tap-target w-5 h-5 flex items-center justify-center" aria-label="إنقاص"><Minus className="w-3 h-3" /></button>
+                                </div>
+                                <button type="button" onClick={() => removeExtra(x.variant_id)} className="no-tap-target p-1 rounded hover:bg-rose-600 hover:text-white text-slate-400 shrink-0" title="إزالة">
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                            </td>
+                            <td className="p-2 align-middle text-center">
+                              <div className="text-xs leading-tight">{renderDiffText(Number(x.price || 0) * Number(x.qty || 1))}</div>
+                            </td>
+                          </tr>
+                        ))}
+                        <tr>
+                          <td colSpan={3} className="p-2">
+                            <button
+                              type="button"
+                              onClick={openExtraPicker}
+                              className="no-tap-target w-full h-9 px-3 rounded-xl border border-dashed border-sky-300 hover:border-[#800000] hover:bg-[#800000]/5 text-sky-700 hover:text-[#800000] inline-flex items-center justify-center gap-1.5 transition-all text-xs font-extrabold"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>إضافة منتج جديد للطلبية</span>
+                            </button>
+                          </td>
+                        </tr>
                       </tbody>
 
                       {/* السطر الأخير: الإجمالي النهائي */}
@@ -1189,8 +1393,14 @@ export default function SalesReturnExchangeModal({
             {/* هيدر المنتقي */}
             <div className="px-4 py-3 bg-slate-50 border-b border-slate-100 flex items-center justify-between gap-2">
               <div>
-                <h4 className="text-sm font-black text-slate-900">اختيار المنتج البديل من المخزون</h4>
-                <p className="text-[11px] font-bold text-slate-500">بدلاً عن: {pickerRowItem.product_name}</p>
+                <h4 className="text-sm font-black text-slate-900">
+                  {pickerRowItem.__extra ? 'إضافة منتج جديد للطلبية' : 'اختيار المنتج البديل من المخزون'}
+                </h4>
+                <p className="text-[11px] font-bold text-slate-500">
+                  {pickerRowItem.__extra
+                    ? 'يُحجز من المخزون عند التأكيد ويُضاف سعره للإجمالي'
+                    : `بدلاً عن: ${pickerRowItem.product_name}`}
+                </p>
               </div>
               <button type="button" onClick={() => setPickerRowItem(null)} className="p-1.5 rounded-lg hover:bg-slate-200/70 text-slate-500">
                 <X className="w-4 h-4" />
@@ -1205,7 +1415,9 @@ export default function SalesReturnExchangeModal({
                   type="text"
                   value={pickerSearch}
                   onChange={(e) => setPickerSearch(e.target.value)}
-                  placeholder="بحث باسم المنتج أو كود المنتج... (اضغط على أي منتج لعرض ألوانه ومقاساته)"
+                  autoFocus
+                  data-testid="picker-search"
+                  placeholder="ابحث بكود المنتج أو اسمه..."
                   className="w-full h-10 pr-9 pl-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold outline-none focus:ring-2 focus:ring-[#800000]/20"
                 />
               </div>
@@ -1213,13 +1425,26 @@ export default function SalesReturnExchangeModal({
 
             {/* قائمة المنتجات (مخفية التفاصيل افتراضياً — تفتح عند الضغط على المنتج) */}
             <div className="p-3 overflow-y-auto space-y-2">
-              {filteredPickerProducts.length === 0 ? (
+              {productsCatalog.length === 0 ? (
+                <div className="py-10 text-center text-xs font-bold text-slate-400 space-y-2">
+                  <div>تعذّر تحميل منتجات المخزون</div>
+                  <button
+                    type="button"
+                    onClick={ensureProductsLoaded}
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+                  >
+                    إعادة المحاولة
+                  </button>
+                </div>
+              ) : filteredPickerProducts.length === 0 ? (
                 <div className="py-10 text-center text-xs font-bold text-slate-400">
                   لا توجد منتجات مطابقة لـ "{pickerSearch}"
                 </div>
               ) : (
                 filteredPickerProducts.map((prod) => {
-                  const isExpanded = Boolean(expandedProdIds[prod.id]);
+                  // عند البحث تُفتح النتائج القليلة تلقائياً لاختيار المقاس مباشرة
+                  const autoOpen = pickerSearch.trim() !== '' && filteredPickerProducts.length <= 3;
+                  const isExpanded = expandedProdIds[prod.id] ?? autoOpen;
                   const totalAvail = (prod.colors || []).reduce(
                     (s, c) => s + (c.variants || []).reduce((vs, v) => vs + Number(v.quantity_available || 0), 0),
                     0
@@ -1229,7 +1454,7 @@ export default function SalesReturnExchangeModal({
                     <div key={prod.id} className="border border-slate-200 rounded-xl overflow-hidden bg-white">
                       <div
                         onClick={() =>
-                          setExpandedProdIds((prev) => ({ ...prev, [prod.id]: !prev[prod.id] }))
+                          setExpandedProdIds((prev) => ({ ...prev, [prod.id]: !isExpanded }))
                         }
                         className="p-2.5 flex items-center justify-between gap-2 bg-slate-50/70 cursor-pointer hover:bg-slate-100/80 transition-colors"
                       >

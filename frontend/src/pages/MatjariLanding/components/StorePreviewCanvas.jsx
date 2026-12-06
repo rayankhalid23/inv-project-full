@@ -1071,23 +1071,11 @@ export default function StorePreviewCanvas({
       : Math.max(0, rawCityDeliveryFee);
   const total = subtotal + deliveryFee;
 
-  // رقم واتساب المعتمد للمتجر (من حساب واتساب المفعّل، أو أول رقم هاتف في التذييل، أو رقم المتجر الأساسي)
+  // رقم واتساب المتجر: من خانة «رقم الواتساب» فقط — لا يؤخذ من أرقام التواصل
   const storeWhatsappNumber = useMemo(() => {
     const waSocial = (config.footer?.socials || []).find((s) => s.id === 'soc-wa' && s.enabled && s.handle);
-    if (waSocial?.handle) {
-      const normalized = normalizeLibyanWhatsapp(waSocial.handle);
-      if (normalized) return normalized;
-    }
-    const firstPhone = (config.footer?.phones || []).find((p) => p?.number?.trim())?.number;
-    if (firstPhone) {
-      const normalized = normalizeLibyanWhatsapp(firstPhone);
-      if (normalized) return normalized;
-    }
-    if (storeMeta?.phone_primary) {
-      return normalizeLibyanWhatsapp(storeMeta.phone_primary);
-    }
-    return '';
-  }, [config.footer?.socials, config.footer?.phones, storeMeta?.phone_primary]);
+    return waSocial?.handle ? normalizeLibyanWhatsapp(waSocial.handle) : '';
+  }, [config.footer?.socials]);
 
   const defaultVariantInfo = (p) => {
     for (const c of p.colors || []) {
@@ -3259,7 +3247,7 @@ export default function StorePreviewCanvas({
 
     const openWhatsappOrder = () => {
       if (!storeWhatsappNumber) {
-        toast.error('يرجى إضافة رقم واتساب أو هاتف في قسم التذييل أولاً');
+        toast.error('لم يُضف رقم واتساب للمتجر بعد (من البيانات الأساسية للمتجر)');
         return;
       }
       const warehouseProductCode = String(variant?.variant_sku || p.code || p.sku || p.id || '').trim();

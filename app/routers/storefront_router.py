@@ -210,8 +210,37 @@ def _serialize_store_profile(profile: StoreProfile, cfg: Optional[StorefrontConf
     }
 
 
+# بيانات التواصل يملكها «البيانات الأساسية للمتجر» (profile.store_theme) وليس مصمم المتجر.
+# تُركَّب فوق تصميم المتجر عند العرض، فرقم الواتساب يُقرأ من خانته فقط ولا يضيع بحفظ المصمم.
+_SETTINGS_FOOTER_KEYS = (("phones", "phones"), ("branches", "branches"), ("workingHours", "working_hours"))
+
+
+def _theme_with_settings(profile: StoreProfile, theme_in: Any) -> dict:
+    theme = copy.deepcopy(theme_in) if isinstance(theme_in, dict) else {}
+    extras = profile.store_theme if isinstance(profile.store_theme, dict) else {}
+    footer = dict(theme.get("footer")) if isinstance(theme.get("footer"), dict) else {}
+    for footer_key, extra_key in _SETTINGS_FOOTER_KEYS:
+        if extras.get(extra_key) is not None:
+            footer[footer_key] = copy.deepcopy(extras[extra_key])
+    src_socials = extras.get("socials") if isinstance(extras.get("socials"), list) else footer.get("socials")
+    socials = [dict(s) for s in (src_socials or []) if isinstance(s, dict)]
+    if "whatsapp_number" in extras:
+        wa = str(extras.get("whatsapp_number") or "").strip()
+        socials = [s for s in socials if s.get("id") != "soc-wa"]
+        socials.append({"id": "soc-wa", "label": "واتساب", "handle": wa, "enabled": bool(wa)})
+    if socials:
+        footer["socials"] = socials
+    if footer:
+        theme["footer"] = footer
+    if extras.get("order_success_message") is not None:
+        checkout = dict(theme.get("checkout")) if isinstance(theme.get("checkout"), dict) else {}
+        checkout["successMessage"] = str(extras.get("order_success_message") or "")
+        theme["checkout"] = checkout
+    return theme
+
+
 def _serialize_storefront_config(profile: StoreProfile, cfg: StorefrontConfig) -> dict:
-    theme = dict(cfg.theme_json) if isinstance(cfg.theme_json, dict) else {}
+    theme = _theme_with_settings(profile, cfg.theme_json)
     extras = profile.store_theme if isinstance(profile.store_theme, dict) else {}
     return {
         "store_id": 1,
@@ -352,21 +381,29 @@ def _apply_theme_to_store(db: Session, profile: StoreProfile, cfg: StorefrontCon
     phones = footer.get("phones") if isinstance(footer.get("phones"), list) else []
     nums = [str(p.get("number") or "").strip() for p in phones if isinstance(p, dict)]
     nums = [n for n in nums if n]
-    if nums:
+    # حفظ المصمم لا يكتب فوق بيانات التواصل المحفوظة من الإعدادات (كانت نسخة المصمم القديمة تمسح الواتساب)؛
+    # يملأ فقط ما لم يُحفظ من الإعدادات بعد
+    extras = dict(profile.store_theme) if isinstance(profile.store_theme, dict) else {}
+    changed = False
+    if nums and "phones" not in extras:
         profile.phone_primary = nums[0][:30]
         profile.phone_secondary = nums[1][:30] if len(nums) > 1 else ""
-    if checkout.get("successMessage") is not None or footer:
-        extras = dict(profile.store_theme) if isinstance(profile.store_theme, dict) else {}
-        if checkout.get("successMessage") is not None:
-            extras["order_success_message"] = str(checkout.get("successMessage") or "")
-        if phones:
-            extras["phones"] = phones
-        if isinstance(footer.get("branches"), list):
-            extras["branches"] = footer["branches"]
-        if isinstance(footer.get("socials"), list):
-            extras["socials"] = footer["socials"]
-        if footer.get("workingHours") is not None:
-            extras["working_hours"] = footer.get("workingHours") or ""
+    if checkout.get("successMessage") is not None and "order_success_message" not in extras:
+        extras["order_success_message"] = str(checkout.get("successMessage") or "")
+        changed = True
+    if phones and "phones" not in extras:
+        extras["phones"] = phones
+        changed = True
+    if isinstance(footer.get("branches"), list) and "branches" not in extras:
+        extras["branches"] = footer["branches"]
+        changed = True
+    if isinstance(footer.get("socials"), list) and "socials" not in extras:
+        extras["socials"] = footer["socials"]
+        changed = True
+    if footer.get("workingHours") is not None and "working_hours" not in extras:
+        extras["working_hours"] = footer.get("workingHours") or ""
+        changed = True
+    if changed:
         profile.store_theme = extras
         flag_modified(profile, "store_theme")
 
@@ -572,7 +609,7 @@ def get_public_storefront(
     catalogs_out = [{"id": cid, "name": name} for cid, name in sorted(seen_catalogs.items(), key=lambda x: x[1])]
 
     store_data = _serialize_store_profile(profile, cfg)
-    store_data["store_theme"] = dict(cfg.theme_json) if isinstance(cfg.theme_json, dict) else {}
+    store_data["store_theme"] = _theme_with_settings(profile, cfg.theme_json)
     store_data["theme_version"] = int(cfg.theme_version or 1)
 
     return {
