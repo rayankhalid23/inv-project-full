@@ -109,10 +109,15 @@ def resolve_storefront_og_metadata(
         if handoff_token:
             manifest_url += f"?handoff={html.escape(str(handoff_token), quote=True)}"
 
+        # استخدام صورة OG بصيغة JPEG أبعاد 1200x630 مضمونة القبول في Meta وواتساب وآيفون
+        og_img_url = f"{base_url}/shop/og-image.jpg"
+        if product_id_raw and str(product_id_raw).strip().isdigit():
+            og_img_url = f"{base_url}/shop/og-image.jpg?product={str(product_id_raw).strip()}"
+
         return {
             "title": title,
             "description": description,
-            "image": image_url or f"{base_url}/favicon.svg",
+            "image": og_img_url,
             "url": page_url,
             "site_name": store_name,
             "theme_color": primary_color,
@@ -121,6 +126,87 @@ def resolve_storefront_og_metadata(
         }
     finally:
         db.close()
+
+
+def render_storefront_og_jpeg(product_id_raw: Optional[str] = None) -> bytes:
+    """
+    توليد صورة معاينة Open Graph قياسية بصيغة JPEG (1200x630) مقبولة 100% في Meta
+    (فيسبوك / ماسنجر / إنستغرام / Meta Business Suite) وواتساب.
+    """
+    import io
+    import os
+    from PIL import Image, ImageOps
+
+    W, H = 1200, 630
+    db = SessionLocal()
+    src_rel = None
+    bg_hex = "#800000"
+    try:
+        profile = db.query(StoreProfile).first()
+        if profile and profile.primary_color and str(profile.primary_color).startswith("#") and len(str(profile.primary_color)) == 7:
+            bg_hex = str(profile.primary_color)
+        if profile and profile.logo_url:
+            src_rel = normalize_media_path(profile.logo_url)
+
+        if product_id_raw and str(product_id_raw).strip().isdigit():
+            pid = int(str(product_id_raw).strip())
+            product = (
+                db.query(Product)
+                .options(joinedload(Product.colors))
+                .filter(Product.id == pid, Product.deleted_at.is_(None))
+                .first()
+            )
+            if product:
+                p_img = normalize_media_path(product.main_image) if product.main_image else None
+                if not p_img and product.colors:
+                    for c in product.colors:
+                        if c.deleted_at is None and c.color_image:
+                            p_img = normalize_media_path(c.color_image)
+                            if p_img:
+                                break
+                if p_img:
+                    src_rel = p_img
+    finally:
+        db.close()
+
+    try:
+        r = int(bg_hex[1:3], 16)
+        g = int(bg_hex[3:5], 16)
+        b = int(bg_hex[5:7], 16)
+    except Exception:
+        r, g, b = 128, 0, 0
+
+    canvas = Image.new("RGB", (W, H), (255, 255, 255))
+    # شريط علوي وسفلي رفيع بلون هوية بيلاجو
+    from PIL import ImageDraw
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle([0, 0, W, 14], fill=(r, g, b))
+    draw.rectangle([0, H - 14, W, H], fill=(r, g, b))
+
+    if src_rel:
+        clean = str(src_rel).lstrip("/").replace("\\", "/")
+        abs_path = os.path.abspath(clean)
+        if os.path.isfile(abs_path):
+            try:
+                with Image.open(abs_path) as im:
+                    im = ImageOps.exif_transpose(im)
+                    if im.mode in ("RGBA", "LA", "P"):
+                        bg = Image.new("RGB", im.size, (255, 255, 255))
+                        rgba = im.convert("RGBA")
+                        bg.paste(rgba, mask=rgba.split()[-1])
+                        im = bg
+                    elif im.mode != "RGB":
+                        im = im.convert("RGB")
+                    im.thumbnail((W - 120, H - 80), Image.Resampling.LANCZOS)
+                    px = (W - im.width) // 2
+                    py = (H - im.height) // 2
+                    canvas.paste(im, (px, py))
+            except Exception:
+                pass
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=86, optimize=True, subsampling="4:2:0")
+    return buf.getvalue()
 
 
 def inject_og_meta_into_html(raw_html: str, meta: dict) -> str:
@@ -145,14 +231,20 @@ def inject_og_meta_into_html(raw_html: str, meta: dict) -> str:
     <title>{t}</title>
     <meta name="description" content="{d}" />
     <meta name="theme-color" content="{color}" />
+    <link rel="canonical" href="{url}" />
     <link rel="manifest" href="{manifest_url}" />
     <meta name="apple-mobile-web-app-title" content="{site}" />
     <link rel="apple-touch-icon" href="{apple_icon}" />
     <meta property="og:type" content="website" />
+    <meta property="og:locale" content="ar_AR" />
     <meta property="og:site_name" content="{site}" />
     <meta property="og:title" content="{t}" />
     <meta property="og:description" content="{d}" />
     <meta property="og:image" content="{img}" />
+    <meta property="og:image:secure_url" content="{img}" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
     <meta property="og:url" content="{url}" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="{t}" />

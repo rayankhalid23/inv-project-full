@@ -246,6 +246,22 @@ def serve_shared_catalog_pdf(token: str, request: Request):
     )
 
 
+@app.api_route("/shop/og-image.jpg", methods=["GET", "HEAD"], include_in_schema=False)
+def serve_storefront_og_image(request: Request):
+    """تقديم صورة معاينة Open Graph قياسية (1200x630 JPEG) لـ Meta وواتساب."""
+    from app.services.storefront_og import render_storefront_og_jpeg
+    prod_param = request.query_params.get("product") or request.query_params.get("p")
+    img_bytes = render_storefront_og_jpeg(product_id_raw=prod_param)
+    return Response(
+        content=b"" if request.method == "HEAD" else img_bytes,
+        media_type="image/jpeg",
+        headers={
+            "Content-Length": str(len(img_bytes)),
+            "Cache-Control": "public, max-age=3600",
+        },
+    )
+
+
 @app.api_route("/shop/manifest.json", methods=["GET", "HEAD"], include_in_schema=False)
 @app.api_route("/shop/{store_identifier}/manifest.json", methods=["GET", "HEAD"], include_in_schema=False)
 def serve_storefront_dynamic_manifest(request: Request, store_identifier: str = "bellagio"):
@@ -330,7 +346,7 @@ if os.path.exists("frontend/dist"):
                     rendered_html = inject_og_meta_into_html(raw_html, og_meta)
                     return HTMLResponse(
                         content="" if request.method == "HEAD" else rendered_html,
-                        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+                        headers={"Cache-Control": "public, max-age=60, must-revalidate"},
                     )
             except Exception as exc:
                 logging.warning(f"Storefront OG meta injection fallback: {exc}")
