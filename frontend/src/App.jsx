@@ -3,7 +3,6 @@ import { Routes, Route, Navigate } from 'react-router-dom';
 import { GuardedBrowserRouter as Router } from './context/UnsavedChangesContext';
 import { useAuth } from './context/AuthContext';
 import { Toaster } from 'react-hot-toast';
-import MainLayout from './components/layout/MainLayout';
 import ErrorBoundary from './components/common/ErrorBoundary';
 
 /**
@@ -31,11 +30,11 @@ function lazyWithRetry(componentImport) {
   });
 }
 
-// صفحة الدخول ولوحة التحكم تُحمّلان مباشرة لأنهما أول ما يراه المستخدم
-import Dashboard from './pages/Dashboard';
-import EmployeeLogin from './pages/auth/EmployeeLogin';
-// يُستورد مباشرةً لأن MainLayout يستورده ثابتاً (يظل مركّباً في كل الصفحات)
-import QuickScanPage from './pages/QuickScanButton';
+// تحميل كسول للهيكل الإداري وصفحات الإدارة حتى لا يحمّلها زبون المتجر الإلكتروني (/shop/bellagio)
+const MainLayout = lazyWithRetry(() => import('./components/layout/MainLayout'));
+const Dashboard = lazyWithRetry(() => import('./pages/Dashboard'));
+const EmployeeLogin = lazyWithRetry(() => import('./pages/auth/EmployeeLogin'));
+const QuickScanPage = lazyWithRetry(() => import('./pages/QuickScanButton'));
 
 // بقية الصفحات تُحمّل كسولاً مع حماية إعادة المحاولة للعمل أوفلاين بسلاسة
 const Settings = lazyWithRetry(() => import('./pages/Settings'));

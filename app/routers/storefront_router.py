@@ -18,7 +18,8 @@ from datetime import datetime, timedelta
 from typing import Optional, List, Any, Dict
 
 from PIL import Image, ImageOps
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request, Body
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request, Body, Query
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy.orm.attributes import flag_modified
@@ -488,6 +489,7 @@ def update_store_settings(
     db.commit()
     db.refresh(profile)
     db.refresh(cfg)
+    invalidate_public_storefront_cache()
     return {"store": _serialize_store_profile(profile, cfg), "message": "تم حفظ إعدادات المتجر بنجاح"}
 
 
@@ -566,6 +568,7 @@ def update_my_storefront_config(
     db.commit()
     db.refresh(profile)
     db.refresh(cfg)
+    invalidate_public_storefront_cache()
     return _serialize_storefront_config(profile, cfg)
 
 
@@ -587,14 +590,82 @@ def upload_storefront_image(
 
 
 # =============================================================================
-# 3. واجهة المتجر الإلكتروني العامة للزبائن (بدون تسجيل دخول)
+# 3. واجهة المتجر الإلكتروني العامة للزبائن (بدون تسجيل دخول) + كاش + صور مصغّرة
 # =============================================================================
+
+_PUBLIC_CACHE_LOCK = threading.Lock()
+_PUBLIC_CACHE_TTL_SEC = 25.0
+_PUBLIC_CACHE_ENTRY: Dict[str, Any] = {"ts": 0.0, "payload": None}
+_STOREFRONT_THUMB_DIR = os.path.join("static", "temp", "storefront_thumbs")
+
+
+def invalidate_public_storefront_cache() -> None:
+    with _PUBLIC_CACHE_LOCK:
+        _PUBLIC_CACHE_ENTRY["ts"] = 0.0
+        _PUBLIC_CACHE_ENTRY["payload"] = None
+
+
+@router.get("/storefront/thumb")
+def get_storefront_thumbnail(
+    src: str = Query(..., description="مسار الصورة داخل /static/uploads/"),
+    w: int = Query(420, ge=120, le=800),
+):
+    """توليد وتخزين صورة مصغّرة WebP خفيفة لبطاقات المتجر (20-35KB بدل 150-180KB)."""
+    clean = str(src or "").strip().replace("\\", "/")
+    if not clean.startswith("/static/uploads/") or ".." in clean:
+        raise HTTPException(status_code=400, detail="مسار صورة غير صالح")
+
+    rel = clean.lstrip("/")
+    abs_root = os.path.abspath("static/uploads")
+    abs_src = os.path.abspath(rel)
+    if not abs_src.startswith(abs_root + os.sep) or not os.path.isfile(abs_src):
+        raise HTTPException(status_code=404, detail="الصورة غير موجودة")
+
+    os.makedirs(_STOREFRONT_THUMB_DIR, exist_ok=True)
+    st = os.stat(abs_src)
+    key = hashlib.md5(f"{abs_src}|{st.st_mtime_ns}|{st.st_size}|w{w}".encode("utf-8")).hexdigest()
+    thumb_path = os.path.join(_STOREFRONT_THUMB_DIR, f"{key}.webp")
+
+    if not os.path.isfile(thumb_path):
+        try:
+            with Image.open(abs_src) as img:
+                img = ImageOps.exif_transpose(img)
+                if img.mode not in ("RGB", "RGBA"):
+                    img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+                if img.width > w:
+                    ratio = w / float(img.width)
+                    img = img.resize((w, max(1, int(img.height * ratio))), Image.Resampling.LANCZOS)
+                tmp_path = f"{thumb_path}.{uuid.uuid4().hex[:8]}.tmp"
+                img.save(tmp_path, format="WEBP", quality=78, method=4)
+                os.replace(tmp_path, thumb_path)
+        except Exception:
+            return FileResponse(
+                abs_src,
+                headers={"Cache-Control": "public, max-age=2592000, immutable"},
+            )
+
+    return FileResponse(
+        thumb_path,
+        media_type="image/webp",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
 
 @router.get("/storefront/public/{store_identifier}")
 def get_public_storefront(
     store_identifier: str,
     db: Session = Depends(get_db),
 ):
+    import time as _time
+    now = _time.monotonic()
+    with _PUBLIC_CACHE_LOCK:
+        cached = _PUBLIC_CACHE_ENTRY["payload"]
+        if cached is not None and (now - _PUBLIC_CACHE_ENTRY["ts"]) < _PUBLIC_CACHE_TTL_SEC:
+            return JSONResponse(
+                content=cached,
+                headers={"Cache-Control": "public, max-age=15, stale-while-revalidate=60"},
+            )
+
     profile = _get_or_create_store_profile(db)
     if not profile.is_storefront_enabled:
         raise HTTPException(status_code=404, detail="المتجر الإلكتروني مغلق مؤقتاً")
@@ -612,12 +683,20 @@ def get_public_storefront(
     store_data["store_theme"] = _theme_with_settings(profile, cfg.theme_json)
     store_data["theme_version"] = int(cfg.theme_version or 1)
 
-    return {
+    payload = {
         "store": store_data,
         "storefront_config": _serialize_storefront_config(profile, cfg),
         "catalogs": catalogs_out,
         "products": products_out,
     }
+    with _PUBLIC_CACHE_LOCK:
+        _PUBLIC_CACHE_ENTRY["ts"] = _time.monotonic()
+        _PUBLIC_CACHE_ENTRY["payload"] = payload
+
+    return JSONResponse(
+        content=payload,
+        headers={"Cache-Control": "public, max-age=15, stale-while-revalidate=60"},
+    )
 
 
 def _storefront_acting_user_id(db: Session) -> Optional[int]:

@@ -56,6 +56,21 @@ const resolveImg = (src) => {
   return mediaUrl(src) || FALLBACK_IMG;
 };
 
+const resolveCardThumbImg = (src) => {
+  if (!src) return FALLBACK_IMG;
+  if (/^(https?:|data:|blob:)/.test(src) || src.startsWith('/store-defaults/')) return src;
+  const clean = String(src).trim();
+  if (clean.startsWith('/static/uploads/')) {
+    return `${API_BASE_URL}/saas/storefront/thumb?src=${encodeURIComponent(clean)}&w=420`;
+  }
+  return mediaUrl(clean) || FALLBACK_IMG;
+};
+
+const DEVICE_SUPPORTS_HOVER =
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+
 async function copyToClipboardFallback(text) {
   if (navigator?.clipboard?.writeText) {
     try {
@@ -2121,7 +2136,7 @@ export default function StorePreviewCanvas({
   const ProductImage = ({ p, className }) => {
     const imgs = (p.images || []).length ? p.images : [FALLBACK_IMG];
     const multi = P.imageMode === 'multi' && imgs.length > 1;
-    const hoverSwap = !multi && P.hoverSecondImage !== false && imgs.length > 1;
+    const hoverSwap = DEVICE_SUPPORTS_HOVER && !multi && P.hoverSecondImage !== false && imgs.length > 1;
     const idx = multi ? (imgIdx[p.id] || 0) % imgs.length : 0;
     const cycle = (dir) => (e) => {
       e.stopPropagation();
@@ -2133,19 +2148,21 @@ export default function StorePreviewCanvas({
         style={{ backgroundColor: imgBackdropBg }}
       >
         <img
-          src={resolveImg(imgs[idx])}
+          src={resolveCardThumbImg(imgs[idx])}
           alt={p.name}
           className="w-full h-full object-cover transition-transform duration-700 ease-out group-hover/card:scale-[1.03]"
           loading="lazy"
+          decoding="async"
         />
-        {/* تبديل سلس وهادئ للصورة الثانية عند تمرير الماوس بدون أي نص أو أيقونات مزعجة */}
+        {/* تبديل سلس وهادئ للصورة الثانية عند تمرير الماوس على الديسكتوب فقط (بدون تحميل مزدوج على الهاتف) */}
         {hoverSwap && (
           <img
-            src={resolveImg(imgs[1])}
+            src={resolveCardThumbImg(imgs[1])}
             alt=""
             aria-hidden="true"
             className="absolute inset-0 w-full h-full object-cover opacity-0 scale-[1.04] transition-all duration-500 ease-out group-hover/card:opacity-100 group-hover/card:scale-100 pointer-events-none"
             loading="lazy"
+            decoding="async"
           />
         )}
         {/* أيقونة المفضلة (قلب أنيق وبسيط بدون دائرة أو ظل، حفظ محلي على جهاز الزبون فقط) */}

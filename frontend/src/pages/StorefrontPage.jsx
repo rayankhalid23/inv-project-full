@@ -138,7 +138,7 @@ export default function StorefrontPage({ mode = 'shop' }) {
         setLiveProducts(Array.isArray(my?.products) ? my.products : []);
         loadBuilderFonts([cfg.initial.fontFamily]);
       } else {
-        const data = await saasApi.getPublicStorefront(slug, { fresh: true });
+        const data = await saasApi.getPublicStorefront(slug);
         const store = data?.store || {};
         const cfg = buildConfigFromServer(store, store.store_theme);
         storeConfigRef.current = cfg;
