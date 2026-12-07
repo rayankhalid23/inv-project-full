@@ -114,7 +114,7 @@ function StatusIcon({ status }) {
 // ========= الصفحة الرئيسية =========
 export default function SalesPage() {
   const { user } = useAuth();
-  const isAdmin = Number(user?.role_id) === 1;
+  const canFilterOrdersByEmployee = Number(user?.role_id) === 1 || Number(user?.role_id) === 2;
 
   // ---- States الأساسية ----
   const [orders, setOrders]           = useState([]);
@@ -1835,8 +1835,8 @@ const updateEditVariantQty = (variantId, qty) => {
               )}
             </div>
 
-            {/* فلتر الموظف + التاريخ (للأدمن فقط) في نفس السطر وبعمودين متساويين — بدون تاريخ يعرض كل طلبات الموظف */}
-            {isAdmin && (
+            {/* فلتر الموظف + التاريخ (للمدير العام والمدير) في نفس السطر وبعمودين متساويين — بدون تاريخ يعرض كل طلبات الموظف */}
+            {canFilterOrdersByEmployee && (
               <div className="grid grid-cols-2 gap-2 w-full md:w-auto md:min-w-[360px] shrink-0">
                 <div className="relative">
                   <div className="absolute inset-y-0 right-0 pr-2.5 flex items-center pointer-events-none">
