@@ -27,10 +27,12 @@ export default defineConfig({
         // يشمل ملفات JS/CSS المُولّدة بأسمائها المُجزّأة (hashed)
         globPatterns: ['**/*.{js,css,html,ico,png,svg,webp,woff,woff2}'],
         navigateFallback: '/index.html',
-        // لا نُرجع index.html للملفات المرفوعة ومسارات التوثيق أو API الصريحة
+        // لا نُرجع index.html للملفات المرفوعة وروابط الـ PDF المختصرة ومسارات التوثيق أو API الصريحة
         navigateFallbackDenylist: [
           /^\/api\//,
           /^\/static\//,
+          /^\/p\//,
+          /\.pdf$/i,
           /^\/docs/,
           /^\/redoc/,
           /^\/openapi\.json/,

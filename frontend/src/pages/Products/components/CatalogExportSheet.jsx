@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Image as ImageIcon, Link2, Download, X, Loader2, Check, ChevronLeft, AlertCircle } from 'lucide-react';
+import { Image as ImageIcon, Link2, Download, X, Loader2, Check, ChevronLeft, AlertCircle, Copy, Share2 } from 'lucide-react';
 import { catalogApi } from '../../../api/catalogApi';
 import { describeApiError } from '../../../utils/netErrors';
 
@@ -17,13 +17,18 @@ async function copyText(text) {
   try {
     const ta = document.createElement('textarea');
     ta.value = text;
+    ta.setAttribute('readonly', '');
     ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '0';
     ta.style.opacity = '0';
     document.body.appendChild(ta);
+    ta.focus();
     ta.select();
+    ta.setSelectionRange(0, text.length);
     const ok = document.execCommand('copy');
     document.body.removeChild(ta);
-    return ok;
+    return Boolean(ok);
   } catch {
     return false;
   }
@@ -59,6 +64,7 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
   const [busyAction, setBusyAction] = useState(null); // 'images' | 'link' | 'pdf' | 'batch-N'
   const [errorMsg, setErrorMsg] = useState('');
   const [copiedUrl, setCopiedUrl] = useState('');
+  const [copiedOk, setCopiedOk] = useState(false);
   const [imagePages, setImagePages] = useState([]);
   const [sentBatches, setSentBatches] = useState({});
 
@@ -67,6 +73,7 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
   const resetResults = () => {
     setErrorMsg('');
     setCopiedUrl('');
+    setCopiedOk(false);
     setImagePages([]);
     setSentBatches({});
   };
@@ -143,19 +150,48 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
     setBusyAction('link');
     setErrorMsg('');
     setImagePages([]);
+    setCopiedOk(false);
     try {
       const res = await catalogApi.exportProductsPdfLink({ ...filters, compact });
       const fullUrl = res?.url?.startsWith('http')
         ? res.url
         : `${window.location.origin}${res?.url || ''}`;
-      await copyText(fullUrl);
       setCopiedUrl(fullUrl);
-      onSuccess?.('تم نسخ رابط الكتالوج');
+      const ok = await copyText(fullUrl);
+      setCopiedOk(ok);
+      if (ok) {
+        onSuccess?.('تم نسخ رابط الكتالوج');
+      }
     } catch (err) {
       setErrorMsg(describeApiError(err, 'تعذر إنشاء رابط PDF'));
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const handleManualCopy = async () => {
+    if (!copiedUrl) return;
+    const ok = await copyText(copiedUrl);
+    setCopiedOk(ok);
+    if (ok) {
+      onSuccess?.('تم نسخ رابط الكتالوج');
+    } else {
+      setErrorMsg('تعذر النسخ التلقائي — انسخ الرابط يدوياً');
+    }
+  };
+
+  const handleSharePdfLink = async () => {
+    if (!copiedUrl) return;
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: 'كتالوج بيلاجو', url: copiedUrl });
+        onSuccess?.('تمت مشاركة الرابط');
+        return;
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+      }
+    }
+    await handleManualCopy();
   };
 
   const handleDownloadPdf = async () => {
@@ -233,20 +269,51 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
           </div>
         )}
 
-        {/* إشعار نسخ الرابط */}
+        {/* شريط الرابط الجاهز مع زر نسخ فوري (يعمل 100% على هواتف آيفون وأندرويد) */}
         {copiedUrl && (
-          <div className="mx-4 mt-3 px-3 py-2.5 rounded-xl bg-emerald-50 border border-emerald-100 text-emerald-700 text-xs font-bold flex items-center justify-between gap-2">
-            <span className="flex items-center gap-1.5">
-              <Check size={14} /> تم نسخ الرابط
-            </span>
-            <a
-              href={copiedUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline text-emerald-800 font-black"
-            >
-              فتح
-            </a>
+          <div className="mx-4 mt-3 p-3 rounded-xl bg-emerald-50 border border-emerald-100 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs font-bold text-emerald-800">
+              <span className="flex items-center gap-1.5">
+                {copiedOk ? <Check size={14} /> : <Link2 size={14} />}
+                {copiedOk ? 'تم نسخ الرابط' : 'الرابط جاهز — اضغط نسخ'}
+              </span>
+              <a
+                href={copiedUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline font-black text-emerald-900"
+              >
+                فتح
+              </a>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                readOnly
+                dir="ltr"
+                value={copiedUrl}
+                onFocus={(e) => e.target.select()}
+                className="flex-1 min-w-0 px-2.5 py-1.5 text-[11px] font-mono bg-white border border-emerald-200 rounded-lg text-slate-700 outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleManualCopy}
+                className="px-3 py-1.5 rounded-lg bg-[#800000] text-white text-xs font-bold flex items-center gap-1 shrink-0 active:scale-95 transition-transform cursor-pointer"
+              >
+                <Copy size={12} />
+                <span>نسخ</span>
+              </button>
+              {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                <button
+                  type="button"
+                  onClick={handleSharePdfLink}
+                  aria-label="مشاركة الرابط"
+                  className="p-1.5 rounded-lg bg-white border border-emerald-200 text-emerald-800 shrink-0 active:scale-95 transition-transform cursor-pointer"
+                >
+                  <Share2 size={14} />
+                </button>
+              )}
+            </div>
           </div>
         )}
 

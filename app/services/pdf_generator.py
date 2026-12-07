@@ -368,7 +368,11 @@ def generate_catalog_images(display_list, output_dir, compact=False):
     توليد صفحات الكتالوج كصور JPEG جاهزة للمشاركة مباشرة في Meta / واتساب / ماسنجر / إنستغرام
     بنفس تصميم وهوية بيلاجو (صورة كل لون متوفر + الاسم + اللون + متوفر + المقاسات + السعر + كود REF).
     """
-    from PIL import Image as PILImage, ImageDraw, ImageFont, ImageOps
+    from PIL import Image as PILImage, ImageDraw, ImageFont, ImageOps, features as PILFeatures
+
+    # إذا كان Pillow مبنياً مع libraqm (HarfBuzz/FriBidi على لينكس)، فهو يشكّل ويُرتّب
+    # العربية تلقائياً بـ direction="rtl" — استخدام format_ar معه يقلب الحروف مرتين!
+    use_raqm = bool(PILFeatures.check("raqm"))
 
     os.makedirs(output_dir, exist_ok=True)
     W, H = 900, 1260
@@ -408,11 +412,29 @@ def generate_catalog_images(display_list, output_dir, compact=False):
         quality=82,
     )
 
-    def _draw_right(draw, x_right, y, text, font, fill):
-        shaped = format_ar(text)
-        bbox = draw.textbbox((0, 0), shaped, font=font)
-        tw = bbox[2] - bbox[0]
-        draw.text((x_right - tw, y), shaped, font=font, fill=fill)
+    def _ar_width(draw, text, font):
+        if use_raqm:
+            return draw.textlength(str(text), font=font, direction="rtl")
+        return draw.textlength(format_ar(text), font=font)
+
+    def _draw_ar_right(draw, x_right, y, text, font, fill):
+        if use_raqm:
+            s = str(text)
+            bbox = draw.textbbox((0, 0), s, font=font, direction="rtl")
+            tw = bbox[2] - bbox[0]
+            draw.text((x_right - tw, y), s, font=font, fill=fill, direction="rtl")
+        else:
+            shaped = format_ar(text)
+            bbox = draw.textbbox((0, 0), shaped, font=font)
+            tw = bbox[2] - bbox[0]
+            draw.text((x_right - tw, y), shaped, font=font, fill=fill)
+
+    def _draw_ar_centered(draw, box_x, box_w, y, text, font, fill):
+        tw = _ar_width(draw, text, font)
+        if use_raqm:
+            draw.text((box_x + (box_w - tw) / 2, y), str(text), font=font, fill=fill, direction="rtl")
+        else:
+            draw.text((box_x + (box_w - tw) / 2, y), format_ar(text), font=font, fill=fill)
 
     def _fit_sizes_text(draw, sizes_list, max_w, font):
         if not sizes_list:
@@ -421,7 +443,7 @@ def generate_catalog_images(display_list, output_dir, compact=False):
         kept = []
         for idx, s in enumerate(sizes_list):
             trial = prefix + " - ".join(kept + [s])
-            if draw.textlength(format_ar(trial), font=font) > max_w and kept:
+            if _ar_width(draw, trial, font) > max_w and kept:
                 rem = len(sizes_list) - idx
                 return prefix + " - ".join(kept) + f" +{rem}"
             kept.append(s)
@@ -475,9 +497,7 @@ def generate_catalog_images(display_list, output_dir, compact=False):
             badge_y = y + 14
             badge_x = x + 14
             draw.rounded_rectangle([badge_x, badge_y, badge_x + 76, badge_y + 28], radius=12, fill=(220, 252, 231))
-            bt = format_ar("متوفر")
-            btw = draw.textlength(bt, font=f_ref)
-            draw.text((badge_x + (76 - btw) / 2, badge_y + 4), bt, font=f_ref, fill=(21, 128, 61))
+            _draw_ar_centered(draw, badge_x, 76, badge_y + 4, "متوفر", f_ref, (21, 128, 61))
 
             # تفاصيل المنتج
             text_y = y + img_box_h + (6 if compact else 10)
@@ -485,14 +505,14 @@ def generate_catalog_images(display_list, output_dir, compact=False):
             max_tw = card_w - 32
 
             name_str = str(item.get("name") or "")[:34]
-            _draw_right(draw, xr, text_y, name_str, f_name, (15, 23, 42))
+            _draw_ar_right(draw, xr, text_y, name_str, f_name, (15, 23, 42))
 
             color_y = text_y + (28 if compact else 36)
-            _draw_right(draw, xr, color_y, f"اللون: {item.get('color_name') or ''}", f_meta, (100, 116, 139))
+            _draw_ar_right(draw, xr, color_y, f"اللون: {item.get('color_name') or ''}", f_meta, (100, 116, 139))
 
             sizes_y = color_y + (24 if compact else 32)
             sizes_str = _fit_sizes_text(draw, item.get("sizes_list") or [], max_tw, f_sizes)
-            _draw_right(draw, xr, sizes_y, sizes_str, f_sizes, (128, 0, 0))
+            _draw_ar_right(draw, xr, sizes_y, sizes_str, f_sizes, (128, 0, 0))
 
             footer_y = y + card_h - (36 if compact else 46)
             price_str = f"LYD {item.get('price', '0')}"
