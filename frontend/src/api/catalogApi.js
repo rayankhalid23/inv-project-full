@@ -354,6 +354,28 @@ exportProductsPdf: async (filters) => {
         throw await unwrapBlobError(error);
     }
 },
+
+exportProductsPdfLink: async (filters) => {
+    const cleanFilters = Object.fromEntries(
+        Object.entries(filters || {}).filter(([_, v]) => v !== '' && v !== null && v !== undefined)
+    );
+    const response = await api.post('/products/export-pdf-link', null, {
+        params: cleanFilters,
+        timeout: 120_000,
+    });
+    return response.data;
+},
+
+exportProductsImages: async (filters) => {
+    const cleanFilters = Object.fromEntries(
+        Object.entries(filters || {}).filter(([_, v]) => v !== '' && v !== null && v !== undefined)
+    );
+    const response = await api.post('/products/export-images', null, {
+        params: cleanFilters,
+        timeout: 120_000,
+    });
+    return response.data;
+},
 // حذف المنتج نهائياً (شامل الألوان والمقاسات والمخزن)
     // تقابل @router.delete("/product/{product_id}")
     deleteFullProduct: async (productId) => {

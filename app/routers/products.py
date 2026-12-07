@@ -27,7 +27,7 @@ from app.models.inventory import Product, ProductColor, ProductVariant, Size, Ca
 from app.schemas.product_display import PaginatedProductDashboard, ProductDeepDiveOut, ProductDashboardItem 
 from app.schemas.inventory import VariantUpdatePartial
 from app.services.qr_service import QRGeneratorService
-from app.services.pdf_generator import generate_catalog_pdf, build_catalog_display_list
+from app.services.pdf_generator import generate_catalog_pdf, generate_catalog_images, build_catalog_display_list
 from app.crud.inventory_sync import sync_product_metrics
 from app.utils import delete_old_image, save_upload_sync
 
@@ -596,20 +596,41 @@ def _pdf_export_failure_detail(*, stage, counts, filter_lines, extra_lines=None,
     return "\n".join(parts)
 
 
-@router.get("/export-pdf")
-def export_products_pdf(
-    size_name: str = Query(None),
-    size_names: str = Query(None, description="أسماء مقاسات متعددة مفصولة بفاصلة، لاختيار أكثر من مقاس معاً"),
-    catalog_id: int = Query(None),
-    catalog_ids: str = Query(None, description="معرّفات كتالوجات متعددة مفصولة بفاصلة، لاختيار أكثر من كتالوج معاً"),
-    product_name: str = Query(None),
-    product_ref: str = Query(None),
-    db: Session = Depends(get_db),
-    current_user = Depends(RoleChecker([1, 2, 3]))
+def _cleanup_old_temp_entries(root_dir: str, max_age_days: int = 7) -> None:
+    """تنظيف تلقائي للملفات المؤقتة الأقدم من أسبوع لمنع امتلاء القرص."""
+    import time as _t
+    import shutil as _sh
+    if not os.path.isdir(root_dir):
+        return
+    cutoff = _t.time() - (max_age_days * 86400)
+    try:
+        for name in os.listdir(root_dir):
+            full = os.path.join(root_dir, name)
+            try:
+                if os.path.getmtime(full) < cutoff:
+                    if os.path.isdir(full):
+                        _sh.rmtree(full, ignore_errors=True)
+                    else:
+                        os.remove(full)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _resolve_catalog_export_cards(
+    db: Session,
+    *,
+    size_name: str = None,
+    size_names: str = None,
+    catalog_id: int = None,
+    catalog_ids: str = None,
+    product_name: str = None,
+    product_ref: str = None,
 ):
+    """استعلام وتجهيز قائمة كروت الكتالوج المتوفرة (مشتركة بين PDF والرابط والصور)."""
     clean_size_name = size_name.strip() if (size_name and isinstance(size_name, str)) else None
 
-    # اختيار متعدد للمقاسات: `size_names` مفصولة بفاصلة (مثال: "M,L,XL").
     size_name_list = []
     if size_names and isinstance(size_names, str):
         seen = set()
@@ -622,7 +643,6 @@ def export_products_pdf(
     if not size_name_list and clean_size_name:
         size_name_list = [clean_size_name]
 
-    # اختيار متعدد للكتالوجات: `catalog_ids` مفصولة بفاصلة (مثال: "1,2,5") مع دعم `catalog_id` المفرد للتوافق
     catalog_id_list = []
     if catalog_ids and isinstance(catalog_ids, str):
         seen_c = set()
@@ -636,7 +656,6 @@ def export_products_pdf(
     if not catalog_id_list and catalog_id:
         catalog_id_list = [int(catalog_id)]
 
-    # عدم تشغيل base.count() في المسار الناجح لتسريع التصدير (يُشغّل فقط عند الفشل للتشخيص)
     base = db.query(Product).filter(Product.deleted_at == None)
     counts = {"total": None, "after_catalog": None, "after_size": None,
               "after_text": None, "renderable": 0}
@@ -657,12 +676,9 @@ def export_products_pdf(
             extra_lines=extra_lines, reason_override=reason_override))
 
     query = base
-
-    # 1) الكتالوج (واحد أو متعدد)
     if catalog_id_list:
         query = query.filter(Product.catalog_id.in_(catalog_id_list))
 
-    # 2) المقاس (واحد أو أكثر) — استعلام فرعي سريع جداً بدلاً من correlated EXISTS المتكررة
     if size_name_list:
         matching_product_ids = (
             db.query(ProductColor.product_id)
@@ -680,22 +696,18 @@ def export_products_pdf(
         )
         query = query.filter(Product.id.in_(matching_product_ids))
 
-    # 3) الاسم والمرجع
     if product_name:
         query = query.filter(Product.name.icontains(product_name))
     if product_ref:
         query = query.filter(Product.reference == product_ref)
 
-    # تحميل كامل شجرة المتغيرات والمقاسات دفعة واحدة بـ selectinload لمنع N+1 query
     query = query.options(
         selectinload(Product.colors)
         .selectinload(ProductColor.variants)
         .selectinload(ProductVariant.size)
     )
-
     products_data = query.all()
 
-    # تشخيص الخطأ فقط إذا كانت النتيجة فارغة (حتى لا نبطئ الطلبات الناجحة بعدادات متكررة)
     if not products_data:
         counts["total"] = base.count()
         if counts["total"] == 0:
@@ -711,14 +723,9 @@ def export_products_pdf(
             fail("size", extra_lines=extra or None, reason_override=reason)
         fail("text")
 
-    # 4) هل يوجد فعلاً ما يُرسم؟ المنتج قد يطابق كل الفلاتر وهو بلا ألوان أو
-    # بألوان بلا مقاسات أو نفدت كميته — وكان الناتج ملف PDF فيه الترويسة فقط
-    # بلا أي تفسير.
     cards = build_catalog_display_list(products_data, size_names=size_name_list)
     counts["renderable"] = len(cards)
     if not cards:
-        # المنتجات وصلت لآخر خطوة، فكل العدّادات السابقة تساوي عدد النتائج —
-        # تركها None كان يُظهر "بعد فلتر الكتالوج: None" في مسار تشخيص مكتمل.
         matched = len(products_data)
         for key in ("after_catalog", "after_size", "after_text"):
             counts[key] = matched
@@ -728,34 +735,55 @@ def export_products_pdf(
              extra_lines=_explain_unrenderable(products_data, size_name_list) + (extra or []),
              reason_override=reason)
 
+    return products_data, cards, catalog_id_list, size_name_list
+
+
+@router.get("/export-pdf")
+def export_products_pdf(
+    size_name: str = Query(None),
+    size_names: str = Query(None, description="أسماء مقاسات متعددة مفصولة بفاصلة، لاختيار أكثر من مقاس معاً"),
+    catalog_id: int = Query(None),
+    catalog_ids: str = Query(None, description="معرّفات كتالوجات متعددة مفصولة بفاصلة، لاختيار أكثر من كتالوج معاً"),
+    product_name: str = Query(None),
+    product_ref: str = Query(None),
+    compact: bool = Query(False, description="نسخة خفيفة (6 كروت/صفحة وحجم أصغر)"),
+    db: Session = Depends(get_db),
+    current_user = Depends(RoleChecker([1, 2, 3]))
+):
+    products_data, cards, catalog_id_list, size_name_list = _resolve_catalog_export_cards(
+        db,
+        size_name=size_name,
+        size_names=size_names,
+        catalog_id=catalog_id,
+        catalog_ids=catalog_ids,
+        product_name=product_name,
+        product_ref=product_ref,
+    )
+
     try:
         buffer = io.BytesIO()
-        # نمرّر display_list الجاهزة مباشرة لمنع إعادة بنائها داخل generate_catalog_pdf
-        # (كانت تُبنى مرتين: مرة هنا للتحقق من الكروت، ومرة داخل generate_catalog_pdf)
-        generate_catalog_pdf(products_data, buffer, size_names=size_name_list, display_list=cards)
+        generate_catalog_pdf(
+            products_data, buffer, size_names=size_name_list,
+            display_list=cards, compact=compact
+        )
         buffer.seek(0)
         create_system_audit_log(
-          db=db,
-          user_id=current_user.id,
-          action_target="report",
-          target_id=0,
-          action_type="export_pdf",
-          details={"type": "catalog", "catalog_ids": catalog_id_list,
-                   "size_names": size_name_list, "cards": len(cards)}
-          )
+            db=db,
+            user_id=current_user.id,
+            action_target="report",
+            target_id=0,
+            action_type="export_pdf",
+            details={"type": "catalog", "catalog_ids": catalog_id_list,
+                     "size_names": size_name_list, "cards": len(cards), "compact": compact}
+        )
 
         return StreamingResponse(
             buffer,
             media_type="application/pdf",
             headers={"Content-Disposition": "attachment; filename=BELLAGIO_Catalog.pdf",
-                     # الكتالوج يتغيّر مع المخزون — لا يُخزَّن أبداً في كاش المتصفح
                      "Cache-Control": "no-store"}
-
         )
     except Exception as e:
-        # الرسالة العامة "فشل في توليد الـ PDF" كانت تبتلع السبب الحقيقي تماماً،
-        # فيستحيل تشخيص العطل من الواجهة. نُبقي التتبّع الكامل في سجل الخادم
-        # ونمرّر نوع الخطأ ونصّه للواجهة.
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=(
             "فشل توليد ملف الـ PDF أثناء الرسم (المنتجات وُجدت والفلاتر صحيحة).\n"
@@ -763,6 +791,115 @@ def export_products_pdf(
             f"الرسالة: {e}\n"
             f"عدد الكروت التي كانت ستُرسم: {len(cards)}"
         ))
+
+
+@router.post("/export-pdf-link")
+def export_products_pdf_link(
+    size_name: str = Query(None),
+    size_names: str = Query(None),
+    catalog_id: int = Query(None),
+    catalog_ids: str = Query(None),
+    product_name: str = Query(None),
+    product_ref: str = Query(None),
+    compact: bool = Query(False),
+    db: Session = Depends(get_db),
+    current_user = Depends(RoleChecker([1, 2, 3]))
+):
+    """توليد ملف PDF وحفظه برابط مباشر قصير (/p/<token>.pdf) لنسخه وإرساله للزبون."""
+    products_data, cards, catalog_id_list, size_name_list = _resolve_catalog_export_cards(
+        db,
+        size_name=size_name,
+        size_names=size_names,
+        catalog_id=catalog_id,
+        catalog_ids=catalog_ids,
+        product_name=product_name,
+        product_ref=product_ref,
+    )
+
+    shared_dir = os.path.join("static", "temp", "shared_pdfs")
+    os.makedirs(shared_dir, exist_ok=True)
+    _cleanup_old_temp_entries(shared_dir, max_age_days=7)
+
+    token = uuid.uuid4().hex[:10]
+    out_path = os.path.join(shared_dir, f"{token}.pdf")
+    try:
+        generate_catalog_pdf(
+            products_data, out_path, size_names=size_name_list,
+            display_list=cards, compact=compact
+        )
+        size_bytes = os.path.getsize(out_path)
+        create_system_audit_log(
+            db=db,
+            user_id=current_user.id,
+            action_target="report",
+            target_id=0,
+            action_type="export_pdf",
+            details={"type": "catalog_link", "catalog_ids": catalog_id_list,
+                     "size_names": size_name_list, "cards": len(cards), "compact": compact}
+        )
+        return {
+            "token": token,
+            "url": f"/p/{token}.pdf",
+            "size_bytes": size_bytes,
+            "cards_count": len(cards),
+            "compact": compact,
+        }
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"فشل تجهيز رابط الـ PDF: {e}")
+
+
+@router.post("/export-images")
+def export_products_images(
+    size_name: str = Query(None),
+    size_names: str = Query(None),
+    catalog_id: int = Query(None),
+    catalog_ids: str = Query(None),
+    product_name: str = Query(None),
+    product_ref: str = Query(None),
+    compact: bool = Query(False),
+    db: Session = Depends(get_db),
+    current_user = Depends(RoleChecker([1, 2, 3]))
+):
+    """توليد صفحات الكتالوج كصور JPEG جاهزة للمشاركة مباشرة في Meta / واتساب / ماسنجر / إنستغرام."""
+    products_data, cards, catalog_id_list, size_name_list = _resolve_catalog_export_cards(
+        db,
+        size_name=size_name,
+        size_names=size_names,
+        catalog_id=catalog_id,
+        catalog_ids=catalog_ids,
+        product_name=product_name,
+        product_ref=product_ref,
+    )
+
+    shared_root = os.path.join("static", "temp", "shared_catalogs")
+    os.makedirs(shared_root, exist_ok=True)
+    _cleanup_old_temp_entries(shared_root, max_age_days=7)
+
+    token = uuid.uuid4().hex[:10]
+    out_dir = os.path.join(shared_root, token)
+    try:
+        filenames = generate_catalog_images(cards, out_dir, compact=compact)
+        pages = [f"/static/temp/shared_catalogs/{token}/{fn}" for fn in filenames]
+        create_system_audit_log(
+            db=db,
+            user_id=current_user.id,
+            action_target="report",
+            target_id=0,
+            action_type="export_pdf",
+            details={"type": "catalog_images", "catalog_ids": catalog_id_list,
+                     "size_names": size_name_list, "cards": len(cards), "pages": len(pages), "compact": compact}
+        )
+        return {
+            "token": token,
+            "pages": pages,
+            "count": len(pages),
+            "cards_count": len(cards),
+            "compact": compact,
+        }
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"فشل توليد صور الكتالوج: {e}")
 
 
 @router.get("/variant/{variant_id}")

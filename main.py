@@ -217,6 +217,35 @@ def status_check():
     }
 
 
+@app.api_route("/p/{token}.pdf", methods=["GET", "HEAD"], include_in_schema=False)
+def serve_shared_catalog_pdf(token: str, request: Request):
+    """عرض ملف PDF المشترك للزبون مباشرةً في المتصفح عبر رابط قصير (/p/<token>.pdf)."""
+    from fastapi.responses import FileResponse
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,32}", token or ""):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    pdf_path = os.path.join("static", "temp", "shared_pdfs", f"{token}.pdf")
+    if not os.path.isfile(pdf_path):
+        return JSONResponse(status_code=404, content={"detail": "انتهت صلاحية رابط الكتالوج أو غير موجود"})
+    if request.method == "HEAD":
+        return Response(
+            content=b"",
+            media_type="application/pdf",
+            headers={
+                "Content-Length": str(os.path.getsize(pdf_path)),
+                "Content-Disposition": 'inline; filename="BELLAGIO_Catalog.pdf"',
+                "Cache-Control": "public, max-age=3600",
+            },
+        )
+    return FileResponse(
+        pdf_path,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'inline; filename="BELLAGIO_Catalog.pdf"',
+            "Cache-Control": "public, max-age=3600",
+        },
+    )
+
+
 @app.api_route("/shop/manifest.json", methods=["GET", "HEAD"], include_in_schema=False)
 @app.api_route("/shop/{store_identifier}/manifest.json", methods=["GET", "HEAD"], include_in_schema=False)
 def serve_storefront_dynamic_manifest(request: Request, store_identifier: str = "bellagio"):

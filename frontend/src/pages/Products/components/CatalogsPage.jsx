@@ -7,6 +7,7 @@ import {
 import { catalogApi } from "../../../api/catalogApi";
 import ProductCard from "./ProductCard"; 
 import CatalogStoreProductsModal from "./CatalogStoreProductsModal";
+import CatalogExportSheet from "./CatalogExportSheet";
 import { saveOfflineAction } from "../../../utils/idbStorage";
 import { isNetworkError, describeApiError } from "../../../utils/netErrors"; 
 
@@ -67,6 +68,7 @@ const CatalogsPage = ({
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isPdfModalOpen, setIsPdfModalOpen] = useState(false);
+  const [exportSheetFilters, setExportSheetFilters] = useState(null);
   const [modalMode, setModalMode] = useState('add');
   const [selectedCatalog, setSelectedCatalog] = useState(null);
   const [catalogName, setCatalogName] = useState('');
@@ -321,37 +323,19 @@ const CatalogsPage = ({
     }
   };
 
-  const handleExportPdf = async (e) => {
+  const handleExportPdf = (e) => {
     e.preventDefault();
-    setPdfLoading(true);
     setErrors(null);
     setSuccessMsg('');
     const cleanFilters = {};
-    // نرسل المقاسات المختارة (واحد أو أكثر) مفصولة بفاصلة — الخادم يفكّكها إلى قائمة
     if (pdfFilters.size_names && pdfFilters.size_names.length > 0) {
       cleanFilters.size_names = pdfFilters.size_names.join(',');
     }
-    // نرسل الكتالوجات المختارة (واحد أو أكثر) مفصولة بفاصلة
     if (pdfFilters.catalog_ids && pdfFilters.catalog_ids.length > 0) {
       cleanFilters.catalog_ids = pdfFilters.catalog_ids.join(',');
     }
-
-    try {
-      await catalogApi.exportProductsPdf(cleanFilters);
-      setSuccessMsg("تم تجهيز ملف PDF بنجاح");
-      setTimeout(() => { setIsPdfModalOpen(false); }, 1000); 
-    } catch (err) {
-      // التفاصيل الخام في الـ console للمطوّر، والرسالة الدقيقة للمستخدم
-      console.error("PDF export failed:", {
-        status: err?.response?.status,
-        detail: err?.response?.data?.detail,
-        filters: cleanFilters,
-        error: err,
-      });
-      setErrors({ pdf: describeApiError(err, "تعذّر تصدير الملف لسبب غير معروف") });
-    } finally {
-      setPdfLoading(false);
-    }
+    setIsPdfModalOpen(false);
+    setExportSheetFilters(cleanFilters);
   };
 
   const handleExportAllQRs = async () => {
@@ -1037,13 +1021,20 @@ useEffect(() => {
                   disabled={pdfLoading}
                   className="w-full py-4 bg-[#800000] hover:bg-[#600000] text-white font-bold text-sm rounded-2xl shadow-lg shadow-[#800000]/10 transition-all active:scale-[0.98] flex items-center justify-center gap-2 disabled:opacity-50"
                 >
-                  {pdfLoading ? <Loader2 size={18} className="animate-spin" /> : <FileDown size={18} />}تحميل PDF 
+                  {pdfLoading ? <Loader2 size={18} className="animate-spin" /> : <FileDown size={18} />}متابعة للتصدير
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
+
+      <CatalogExportSheet
+        isOpen={Boolean(exportSheetFilters)}
+        filters={exportSheetFilters || {}}
+        onClose={() => setExportSheetFilters(null)}
+        onSuccess={(msg) => setSuccessMsg(msg)}
+      />
 
       {isModalOpen && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm">

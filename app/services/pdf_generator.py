@@ -210,7 +210,7 @@ def _prepare_thumb_bytes(img_path, max_w_px=260, max_h_px=260, quality=58):
         return None
 
 
-def _preload_images_parallel(items):
+def _preload_images_parallel(items, max_w_px=260, max_h_px=260, quality=58):
     """معالجة وتصغير جميع الصور الفريدة بالتوازي على عدة خيوط قبل بدء الرسم."""
     unique_paths = {}
     for it in items:
@@ -227,7 +227,7 @@ def _preload_images_parallel(items):
     workers = min(8, max(2, len(abs_list)))
     bytes_by_abs = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = pool.map(_prepare_thumb_bytes, abs_list)
+        results = pool.map(lambda p: _prepare_thumb_bytes(p, max_w_px=max_w_px, max_h_px=max_h_px, quality=quality), abs_list)
         for abs_p, raw_bytes in zip(abs_list, results):
             if raw_bytes:
                 bytes_by_abs[abs_p] = raw_bytes
@@ -235,48 +235,52 @@ def _preload_images_parallel(items):
     return {raw: bytes_by_abs.get(abs_p) for raw, abs_p in unique_paths.items()}
 
 
-def generate_catalog_pdf(products_or_display_list, output_path, size_name=None, display_list=None, size_names=None):
-    """توليد PDF الكتالوج بسرعة عالية (معالجة صور متوازية + كاش دائم + ضغط PDF)."""
+def generate_catalog_pdf(products_or_display_list, output_path, size_name=None, display_list=None, size_names=None, compact=False):
+    """توليد PDF الكتالوج بسرعة عالية مع دعم النسخة العادية (4 كروت/صفحة) والخفيفة (6 كروت/صفحة)."""
     c = canvas.Canvas(output_path, pagesize=A4, pageCompression=1)
     width, height = A4
-    
+
     # إعدادات التنسيق (كارت المنتج)
-    margin = 1.2 * cm
-    card_width = (width - 3 * margin) / 2 # عمودين في الصفحة
-    card_height = 10.5 * cm 
-    gap = 0.5 * cm
-    y_position = height - 5.2 * cm
+    margin = 1.0 * cm if compact else 1.2 * cm
+    card_width = (width - 3 * margin) / 2  # عمودين في الصفحة
+    card_height = 7.6 * cm if compact else 10.5 * cm
+    gap = 0.35 * cm if compact else 0.5 * cm
+    header_h = 2.8 * cm if compact else 3.8 * cm
+    start_y = height - header_h - (0.6 * cm if compact else 1.4 * cm)
+    y_position = start_y
 
     def draw_header(canvas_obj):
-        # 1. خلفية العنوان (مستطيل عنابي)
         canvas_obj.setFillColor(MAROON_COLOR)
-        canvas_obj.rect(0, height - 3.8*cm, width, 3.8*cm, fill=1, stroke=0)
-        
-        # 2. نصوص العنوان باللون الأبيض
+        canvas_obj.rect(0, height - header_h, width, header_h, fill=1, stroke=0)
+
         canvas_obj.setFillColor(colors.white)
-        canvas_obj.setFont("Helvetica-Bold", 28)
-        canvas_obj.drawCentredString(width/2, height - 1.8*cm, "BELLAGIO")
-        
-        canvas_obj.setFont("Helvetica", 12)
-        canvas_obj.drawCentredString(width/2, height - 2.8*cm, "PREMIUM COLLECTION")
+        canvas_obj.setFont("Helvetica-Bold", 22 if compact else 28)
+        canvas_obj.drawCentredString(width / 2, height - (1.4 * cm if compact else 1.8 * cm), "BELLAGIO")
+
+        canvas_obj.setFont("Helvetica", 10 if compact else 12)
+        canvas_obj.drawCentredString(width / 2, height - (2.2 * cm if compact else 2.8 * cm), "PREMIUM COLLECTION")
 
     draw_header(c)
 
-    # إذا مُرِّرت display_list جاهزة نستخدمها مباشرة (لا نُعيد بناءها)
-    # وإلا نبنيها من قائمة المنتجات ORM
     if display_list is not None:
         items = display_list
     else:
         items = build_catalog_display_list(products_or_display_list, size_name=size_name, size_names=size_names)
 
-    # تحميل وتصغير كل الصور بالتوازي في الذاكرة (بدون ملفات مؤقتة)
-    preloaded_images = _preload_images_parallel(items)
+    # تحميل وتصغير كل الصور بالتوازي في الذاكرة
+    if compact:
+        preloaded_images = _preload_images_parallel(items, max_w_px=210, max_h_px=210, quality=52)
+    else:
+        preloaded_images = _preload_images_parallel(items, max_w_px=260, max_h_px=260, quality=58)
+
+    img_area_height = 3.8 * cm if compact else 6.0 * cm
+    avail_green = colors.HexColor("#15803D")
 
     for i, item in enumerate(items):
         if y_position < card_height + margin:
             c.showPage()
             draw_header(c)
-            y_position = height - 5.2 * cm
+            y_position = start_y
 
         col = i % 2
         current_x = margin if col == 0 else margin + card_width + margin
@@ -284,56 +288,223 @@ def generate_catalog_pdf(products_or_display_list, output_path, size_name=None, 
         # --- مظهر كرت المنتج ---
         c.setStrokeColor(colors.lightgrey)
         c.setFillColor(colors.white)
-        c.roundRect(current_x, y_position - card_height, card_width, card_height, 12, stroke=1, fill=1)
+        c.roundRect(current_x, y_position - card_height, card_width, card_height, 10 if compact else 12, stroke=1, fill=1)
 
         # --- رسم الصورة من الذاكرة مباشرة ---
-        img_area_height = 6 * cm
         img_bytes = preloaded_images.get(item.get('img'))
-        
         if img_bytes:
             try:
                 img_reader = ImageReader(io.BytesIO(img_bytes))
-                c.drawImage(img_reader, current_x + 0.2*cm, y_position - img_area_height - 0.2*cm,
-                            width=card_width-0.4*cm, height=img_area_height, preserveAspectRatio=True)
+                c.drawImage(img_reader, current_x + 0.2 * cm, y_position - img_area_height - 0.18 * cm,
+                            width=card_width - 0.4 * cm, height=img_area_height, preserveAspectRatio=True)
             except Exception:
                 c.setFillColor(colors.grey)
-                c.drawCentredString(current_x + card_width/2, y_position - 3*cm, "Image Error")
+                c.drawCentredString(current_x + card_width / 2, y_position - img_area_height / 2, "Image Error")
         else:
             c.setFillColor(colors.lightgrey)
-            c.drawCentredString(current_x + card_width/2, y_position - 3*cm, format_ar("بدون صورة"))
+            c.drawCentredString(current_x + card_width / 2, y_position - img_area_height / 2, format_ar("بدون صورة"))
+
+        # --- شارة التوفر ---
+        c.setFillColor(avail_green)
+        c.setFont(ARABIC_FONT, 8 if compact else 9)
+        c.drawString(current_x + 0.35 * cm, y_position - (img_area_height + (0.65 * cm if compact else 0.8 * cm)), format_ar("متوفر"))
 
         # --- عرض البيانات ---
         c.setFillColor(colors.black)
-        
-        # 1. اسم المنتج (عربي)
-        c.setFont(ARABIC_FONT, 12)
-        c.drawRightString(current_x + card_width - 0.5*cm, y_position - 6.8*cm, format_ar(item['name']))
+        if compact:
+            c.setFont(ARABIC_FONT, 10)
+            c.drawRightString(current_x + card_width - 0.35 * cm, y_position - 4.45 * cm, format_ar(item['name']))
 
-        # 2. اللون (رمادي)
-        c.setFont(ARABIC_FONT, 9)
-        c.setFillColor(colors.grey)
-        c.drawRightString(current_x + card_width - 0.5*cm, y_position - 7.5*cm, format_ar(f"اللون: {item['color_name']}"))
-        
-        # 3. المقاسات مع لفّ النص على عدة أسطر
-        c.setFillColor(MAROON_COLOR)
-        c.setFont(ARABIC_FONT, 10)
-        sizes_max_width = card_width - 1 * cm
-        sizes_lines = wrap_sizes_lines(c, item['sizes_list'], "المقاسات: ", sizes_max_width, ARABIC_FONT, 10)
-        sizes_line_height = 0.45 * cm
-        for line_idx, line_text in enumerate(sizes_lines):
-            c.drawRightString(current_x + card_width - 0.5*cm, y_position - 8.2*cm - (line_idx * sizes_line_height), line_text)
+            c.setFont(ARABIC_FONT, 8)
+            c.setFillColor(colors.grey)
+            c.drawRightString(current_x + card_width - 0.35 * cm, y_position - 5.0 * cm, format_ar(f"اللون: {item['color_name']}"))
 
-        # 4. السعر
-        c.setFillColor(colors.black)
-        c.setFont("Helvetica-Bold", 14)
-        c.drawRightString(current_x + card_width - 0.5*cm, y_position - 9.2*cm, f"LYD {item['price']}")
+            c.setFillColor(MAROON_COLOR)
+            c.setFont(ARABIC_FONT, 8.5)
+            sizes_max_width = card_width - 0.7 * cm
+            sizes_lines = wrap_sizes_lines(c, item['sizes_list'], "المقاسات: ", sizes_max_width, ARABIC_FONT, 8.5, max_lines=2)
+            for line_idx, line_text in enumerate(sizes_lines):
+                c.drawRightString(current_x + card_width - 0.35 * cm, y_position - 5.55 * cm - (line_idx * 0.38 * cm), line_text)
 
-        # 5. كود المنتج
-        c.setFont("Helvetica", 7)
-        c.setFillColor(colors.grey)
-        c.drawString(current_x + 0.5*cm, y_position - 10*cm, f"REF: {item['ref']}")
+            c.setFillColor(colors.black)
+            c.setFont("Helvetica-Bold", 11)
+            c.drawRightString(current_x + card_width - 0.35 * cm, y_position - 6.75 * cm, f"LYD {item['price']}")
+
+            c.setFont("Helvetica", 6.5)
+            c.setFillColor(colors.grey)
+            c.drawString(current_x + 0.35 * cm, y_position - 7.2 * cm, f"REF: {item['ref']}")
+        else:
+            c.setFont(ARABIC_FONT, 12)
+            c.drawRightString(current_x + card_width - 0.5 * cm, y_position - 6.8 * cm, format_ar(item['name']))
+
+            c.setFont(ARABIC_FONT, 9)
+            c.setFillColor(colors.grey)
+            c.drawRightString(current_x + card_width - 0.5 * cm, y_position - 7.5 * cm, format_ar(f"اللون: {item['color_name']}"))
+
+            c.setFillColor(MAROON_COLOR)
+            c.setFont(ARABIC_FONT, 10)
+            sizes_max_width = card_width - 1 * cm
+            sizes_lines = wrap_sizes_lines(c, item['sizes_list'], "المقاسات: ", sizes_max_width, ARABIC_FONT, 10)
+            sizes_line_height = 0.45 * cm
+            for line_idx, line_text in enumerate(sizes_lines):
+                c.drawRightString(current_x + card_width - 0.5 * cm, y_position - 8.2 * cm - (line_idx * sizes_line_height), line_text)
+
+            c.setFillColor(colors.black)
+            c.setFont("Helvetica-Bold", 14)
+            c.drawRightString(current_x + card_width - 0.5 * cm, y_position - 9.2 * cm, f"LYD {item['price']}")
+
+            c.setFont("Helvetica", 7)
+            c.setFillColor(colors.grey)
+            c.drawString(current_x + 0.5 * cm, y_position - 10 * cm, f"REF: {item['ref']}")
 
         if col == 1:
             y_position -= (card_height + gap)
 
-    c.save()
+    c.save()
+
+
+def generate_catalog_images(display_list, output_dir, compact=False):
+    """
+    توليد صفحات الكتالوج كصور JPEG جاهزة للمشاركة مباشرة في Meta / واتساب / ماسنجر / إنستغرام
+    بنفس تصميم وهوية بيلاجو (صورة كل لون متوفر + الاسم + اللون + متوفر + المقاسات + السعر + كود REF).
+    """
+    from PIL import Image as PILImage, ImageDraw, ImageFont, ImageOps
+
+    os.makedirs(output_dir, exist_ok=True)
+    W, H = 900, 1260
+    cols = 2
+    rows = 3 if compact else 2
+    per_page = cols * rows
+
+    header_h = 108 if compact else 132
+    margin_x = 28
+    gap_x = 22
+    gap_y = 20 if compact else 24
+    margin_bottom = 26
+
+    card_w = (W - (2 * margin_x) - gap_x) // 2
+    avail_h = H - header_h - 24 - margin_bottom - ((rows - 1) * gap_y)
+    card_h = avail_h // rows
+
+    def _load_font(size):
+        try:
+            return ImageFont.truetype(FONT_PATH, size)
+        except Exception:
+            return ImageFont.load_default()
+
+    f_brand = _load_font(42 if not compact else 36)
+    f_sub = _load_font(18 if not compact else 15)
+    f_name = _load_font(22 if not compact else 18)
+    f_meta = _load_font(17 if not compact else 14)
+    f_sizes = _load_font(18 if not compact else 15)
+    f_price = _load_font(24 if not compact else 20)
+    f_ref = _load_font(14 if not compact else 12)
+
+    img_box_h = int(card_h * (0.52 if compact else 0.57))
+    preloaded = _preload_images_parallel(
+        display_list,
+        max_w_px=card_w - 20,
+        max_h_px=img_box_h - 12,
+        quality=82,
+    )
+
+    def _draw_right(draw, x_right, y, text, font, fill):
+        shaped = format_ar(text)
+        bbox = draw.textbbox((0, 0), shaped, font=font)
+        tw = bbox[2] - bbox[0]
+        draw.text((x_right - tw, y), shaped, font=font, fill=fill)
+
+    def _fit_sizes_text(draw, sizes_list, max_w, font):
+        if not sizes_list:
+            return "المقاسات: متوفرة"
+        prefix = "المقاسات: "
+        kept = []
+        for idx, s in enumerate(sizes_list):
+            trial = prefix + " - ".join(kept + [s])
+            if draw.textlength(format_ar(trial), font=font) > max_w and kept:
+                rem = len(sizes_list) - idx
+                return prefix + " - ".join(kept) + f" +{rem}"
+            kept.append(s)
+        return prefix + " - ".join(kept)
+
+    saved_files = []
+    total_pages = (len(display_list) + per_page - 1) // per_page
+
+    for page_idx in range(total_pages):
+        page_items = display_list[page_idx * per_page : (page_idx + 1) * per_page]
+        canvas_img = PILImage.new("RGB", (W, H), (248, 250, 252))
+        draw = ImageDraw.Draw(canvas_img)
+
+        # هيدر بيلاجو العنابي
+        draw.rectangle([0, 0, W, header_h], fill=(128, 0, 0))
+        bw = draw.textlength("BELLAGIO", font=f_brand)
+        draw.text(((W - bw) / 2, 16 if compact else 24), "BELLAGIO", font=f_brand, fill=(255, 255, 255))
+        sub_txt = f"PREMIUM COLLECTION  •  {page_idx + 1}/{total_pages}"
+        sw = draw.textlength(sub_txt, font=f_sub)
+        draw.text(((W - sw) / 2, 68 if compact else 82), sub_txt, font=f_sub, fill=(245, 225, 225))
+
+        for idx_on_page, item in enumerate(page_items):
+            r = idx_on_page // cols
+            c_idx = idx_on_page % cols
+            # في العربية: العمود الأول يمين والعمود الثاني يسار
+            x = (W - margin_x - card_w) if c_idx == 0 else margin_x
+            y = header_h + 24 + r * (card_h + gap_y)
+
+            draw.rounded_rectangle(
+                [x, y, x + card_w, y + card_h],
+                radius=18,
+                fill=(255, 255, 255),
+                outline=(226, 232, 240),
+                width=2,
+            )
+
+            # الصورة
+            img_bytes = preloaded.get(item.get("img"))
+            if img_bytes:
+                try:
+                    with PILImage.open(io.BytesIO(img_bytes)) as pim:
+                        pim = ImageOps.exif_transpose(pim).convert("RGB")
+                        pim.thumbnail((card_w - 20, img_box_h - 14), PILImage.Resampling.LANCZOS)
+                        px = x + (card_w - pim.width) // 2
+                        py = y + 10 + (img_box_h - 14 - pim.height) // 2
+                        canvas_img.paste(pim, (px, py))
+                except Exception:
+                    pass
+
+            # شارة "متوفر" الخضراء
+            badge_y = y + 14
+            badge_x = x + 14
+            draw.rounded_rectangle([badge_x, badge_y, badge_x + 76, badge_y + 28], radius=12, fill=(220, 252, 231))
+            bt = format_ar("متوفر")
+            btw = draw.textlength(bt, font=f_ref)
+            draw.text((badge_x + (76 - btw) / 2, badge_y + 4), bt, font=f_ref, fill=(21, 128, 61))
+
+            # تفاصيل المنتج
+            text_y = y + img_box_h + (6 if compact else 10)
+            xr = x + card_w - 16
+            max_tw = card_w - 32
+
+            name_str = str(item.get("name") or "")[:34]
+            _draw_right(draw, xr, text_y, name_str, f_name, (15, 23, 42))
+
+            color_y = text_y + (28 if compact else 36)
+            _draw_right(draw, xr, color_y, f"اللون: {item.get('color_name') or ''}", f_meta, (100, 116, 139))
+
+            sizes_y = color_y + (24 if compact else 32)
+            sizes_str = _fit_sizes_text(draw, item.get("sizes_list") or [], max_tw, f_sizes)
+            _draw_right(draw, xr, sizes_y, sizes_str, f_sizes, (128, 0, 0))
+
+            footer_y = y + card_h - (36 if compact else 46)
+            price_str = f"LYD {item.get('price', '0')}"
+            pw = draw.textlength(price_str, font=f_price)
+            draw.text((xr - pw, footer_y), price_str, font=f_price, fill=(15, 23, 42))
+
+            ref_str = f"REF: {item.get('ref', '')}"
+            draw.text((x + 16, footer_y + (6 if compact else 8)), ref_str, font=f_ref, fill=(148, 163, 184))
+
+        filename = f"page_{page_idx + 1:02d}.jpg"
+        out_path = os.path.join(output_dir, filename)
+        canvas_img.save(out_path, "JPEG", quality=82, optimize=True, subsampling="4:2:0")
+        saved_files.append(filename)
+
+    return saved_files
