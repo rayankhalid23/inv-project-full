@@ -1,9 +1,7 @@
-import React, { useState } from 'react';
-import { Image as ImageIcon, Link2, Download, X, Loader2, Check, ChevronLeft, AlertCircle, Copy, Share2 } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Link2, Download, X, Loader2, Check, ChevronLeft, AlertCircle, Copy, Share2 } from 'lucide-react';
 import { catalogApi } from '../../../api/catalogApi';
 import { describeApiError } from '../../../utils/netErrors';
-
-const SHARE_BATCH_SIZE = 10;
 
 async function copyText(text) {
   if (navigator?.clipboard?.writeText) {
@@ -34,122 +32,38 @@ async function copyText(text) {
   }
 }
 
-async function fetchImageFiles(urls, startIdx = 0) {
-  const files = [];
-  for (let i = 0; i < urls.length; i++) {
-    const resp = await fetch(urls[i]);
-    if (!resp.ok) throw new Error('تعذر تحميل صورة الصفحة');
-    const blob = await resp.blob();
-    const pageNo = String(startIdx + i + 1).padStart(2, '0');
-    files.push(new File([blob], `BELLAGIO_${pageNo}.jpg`, { type: 'image/jpeg' }));
-  }
-  return files;
-}
-
-function downloadFiles(files) {
-  files.forEach((file) => {
-    const url = URL.createObjectURL(file);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = file.name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
-  });
-}
-
 export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSuccess }) {
   const [compact, setCompact] = useState(false);
-  const [busyAction, setBusyAction] = useState(null); // 'images' | 'link' | 'pdf' | 'batch-N'
+  const [busyAction, setBusyAction] = useState(null); // 'link' | 'pdf'
   const [errorMsg, setErrorMsg] = useState('');
   const [copiedUrl, setCopiedUrl] = useState('');
   const [copiedOk, setCopiedOk] = useState(false);
-  const [imagePages, setImagePages] = useState([]);
-  const [sentBatches, setSentBatches] = useState({});
+
+  // تصفير أي رابط سابق أو خطأ فور فتح النافذة أو تغيّر الفلاتر
+  useEffect(() => {
+    if (isOpen) {
+      setErrorMsg('');
+      setCopiedUrl('');
+      setCopiedOk(false);
+      setBusyAction(null);
+    }
+  }, [isOpen, filters]);
 
   if (!isOpen) return null;
-
-  const resetResults = () => {
-    setErrorMsg('');
-    setCopiedUrl('');
-    setCopiedOk(false);
-    setImagePages([]);
-    setSentBatches({});
-  };
 
   const handleModeChange = (nextCompact) => {
     if (busyAction) return;
     setCompact(nextCompact);
-    resetResults();
-  };
-
-  const shareBatch = async (urls, batchIndex) => {
-    const startIdx = batchIndex * SHARE_BATCH_SIZE;
-    setBusyAction(`batch-${batchIndex}`);
-    setErrorMsg('');
-    try {
-      const files = await fetchImageFiles(urls, startIdx);
-      if (navigator.share && navigator.canShare && navigator.canShare({ files })) {
-        await navigator.share({ files, title: 'كتالوج بيلاجو' });
-        setSentBatches((prev) => ({ ...prev, [batchIndex]: true }));
-        onSuccess?.('تمت المشاركة بنجاح');
-      } else {
-        downloadFiles(files);
-        setSentBatches((prev) => ({ ...prev, [batchIndex]: true }));
-        onSuccess?.(`تم حفظ ${files.length} صور على الجهاز`);
-      }
-    } catch (err) {
-      if (err?.name !== 'AbortError') {
-        setErrorMsg(describeApiError(err, 'تعذرت مشاركة الصور'));
-      }
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleShareImages = async () => {
-    if (busyAction) return;
-    setBusyAction('images');
     setErrorMsg('');
     setCopiedUrl('');
-    try {
-      const res = await catalogApi.exportProductsImages({ ...filters, compact });
-      const pages = Array.isArray(res?.pages) ? res.pages : [];
-      if (!pages.length) {
-        setErrorMsg('لا توجد صور متاحة للمشاركة');
-        return;
-      }
-      if (pages.length <= SHARE_BATCH_SIZE) {
-        const files = await fetchImageFiles(pages, 0);
-        if (navigator.share && navigator.canShare && navigator.canShare({ files })) {
-          await navigator.share({ files, title: 'كتالوج بيلاجو' });
-          onSuccess?.('تمت المشاركة بنجاح');
-          onClose();
-        } else {
-          downloadFiles(files);
-          onSuccess?.(`تم حفظ ${files.length} صور على الجهاز`);
-          onClose();
-        }
-      } else {
-        // أكثر من 10 صور — نعرض دفعات بحد 10 صور (حد Meta / إنستغرام / واتساب)
-        setImagePages(pages);
-        setSentBatches({});
-      }
-    } catch (err) {
-      if (err?.name !== 'AbortError') {
-        setErrorMsg(describeApiError(err, 'تعذر تجهيز صور الكتالوج'));
-      }
-    } finally {
-      setBusyAction(null);
-    }
+    setCopiedOk(false);
   };
 
   const handleCopyPdfLink = async () => {
     if (busyAction) return;
     setBusyAction('link');
     setErrorMsg('');
-    setImagePages([]);
+    setCopiedUrl('');
     setCopiedOk(false);
     try {
       const res = await catalogApi.exportProductsPdfLink({ ...filters, compact });
@@ -208,11 +122,6 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
       setBusyAction(null);
     }
   };
-
-  const batches = [];
-  for (let i = 0; i < imagePages.length; i += SHARE_BATCH_SIZE) {
-    batches.push(imagePages.slice(i, i + SHARE_BATCH_SIZE));
-  }
 
   return (
     <div
@@ -317,23 +226,8 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
           </div>
         )}
 
-        {/* الصفوف الثلاثة النظيفة (الخيار الثالث) */}
+        {/* خياران نظيفان فقط: نسخ رابط PDF + تنزيل PDF */}
         <div className="divide-y divide-slate-100">
-          <button
-            type="button"
-            onClick={handleShareImages}
-            disabled={Boolean(busyAction)}
-            className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-slate-50 active:bg-slate-100 transition-colors cursor-pointer disabled:opacity-60"
-          >
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-[#800000] text-white flex items-center justify-center shrink-0">
-                {busyAction === 'images' ? <Loader2 size={16} className="animate-spin" /> : <ImageIcon size={16} />}
-              </div>
-              <span className="font-bold text-sm text-slate-800">مشاركة كصور</span>
-            </div>
-            <ChevronLeft size={16} className="text-slate-400" />
-          </button>
-
           <button
             type="button"
             onClick={handleCopyPdfLink}
@@ -341,7 +235,7 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
             className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-slate-50 active:bg-slate-100 transition-colors cursor-pointer disabled:opacity-60"
           >
             <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-[#80000012] text-[#800000] flex items-center justify-center shrink-0">
+              <div className="w-9 h-9 rounded-xl bg-[#800000] text-white flex items-center justify-center shrink-0">
                 {busyAction === 'link' ? <Loader2 size={16} className="animate-spin" /> : <Link2 size={16} />}
               </div>
               <span className="font-bold text-sm text-slate-800">نسخ رابط PDF</span>
@@ -356,51 +250,14 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
             className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-slate-50 active:bg-slate-100 transition-colors cursor-pointer disabled:opacity-60"
           >
             <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-slate-100 text-slate-500 flex items-center justify-center shrink-0">
+              <div className="w-9 h-9 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center shrink-0">
                 {busyAction === 'pdf' ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
               </div>
-              <span className="font-semibold text-sm text-slate-500">تنزيل PDF</span>
+              <span className="font-semibold text-sm text-slate-600">تنزيل PDF</span>
             </div>
             <ChevronLeft size={16} className="text-slate-400" />
           </button>
         </div>
-
-        {/* دفعات الصور التلقائية إذا تجاوزت 10 صور */}
-        {batches.length > 1 && (
-          <div className="px-4 py-3 bg-slate-50 border-t border-slate-100 space-y-2">
-            <div className="text-xs font-bold text-slate-600">
-              {imagePages.length} صورة — اختر الدفعة للمشاركة:
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              {batches.map((batchUrls, idx) => {
-                const from = idx * SHARE_BATCH_SIZE + 1;
-                const to = from + batchUrls.length - 1;
-                const isDone = Boolean(sentBatches[idx]);
-                const isBusy = busyAction === `batch-${idx}`;
-                return (
-                  <button
-                    key={idx}
-                    type="button"
-                    disabled={Boolean(busyAction)}
-                    onClick={() => shareBatch(batchUrls, idx)}
-                    className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                      isDone
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                        : 'bg-[#800000] text-white hover:bg-[#660000]'
-                    }`}
-                  >
-                    {isBusy ? (
-                      <Loader2 size={13} className="animate-spin" />
-                    ) : isDone ? (
-                      <Check size={13} />
-                    ) : null}
-                    <span>{`صور ${from}–${to}`}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
       </div>
     </div>
   );

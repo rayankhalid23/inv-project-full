@@ -4,7 +4,6 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 const { mockCatalogApi } = vi.hoisted(() => ({
   mockCatalogApi: {
-    exportProductsImages: vi.fn(),
     exportProductsPdfLink: vi.fn(),
     exportProductsPdf: vi.fn(),
   },
@@ -22,7 +21,7 @@ const flush = async () => {
   });
 };
 
-describe('CatalogExportSheet (Option 3 — compact rows)', () => {
+describe('CatalogExportSheet (link & download only + reset on reopen)', () => {
   let container;
   let root;
 
@@ -39,7 +38,7 @@ describe('CatalogExportSheet (Option 3 — compact rows)', () => {
     vi.clearAllMocks();
   });
 
-  it('copies PDF share link and supports switching to light mode (compact=true)', async () => {
+  it('shows only نسخ رابط PDF and تنزيل PDF (no image share) and clears previous link on reopen', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {
       value: { writeText },
@@ -51,28 +50,29 @@ describe('CatalogExportSheet (Option 3 — compact rows)', () => {
       size_bytes: 512000,
     });
 
-    const onSuccess = vi.fn();
     await act(async () => {
       root.render(
         <CatalogExportSheet
           isOpen
           filters={{ catalog_ids: '1', size_names: 'M' }}
           onClose={() => {}}
-          onSuccess={onSuccess}
+          onSuccess={() => {}}
         />
       );
     });
 
-    // تبديل إلى الوضع الخفيف
+    // لا يوجد زر مشاركة كصور
+    expect(container.textContent).not.toContain('مشاركة كصور');
+    expect(container.textContent).toContain('نسخ رابط PDF');
+    expect(container.textContent).toContain('تنزيل PDF');
+
+    // إنشاء رابط في الوضع الخفيف
     const lightBtn = [...container.querySelectorAll('button')].find((b) => b.textContent.trim() === 'خفيف');
-    expect(lightBtn).toBeTruthy();
     await act(async () => {
       lightBtn.click();
     });
 
-    // الضغط على نسخ رابط PDF
     const copyBtn = [...container.querySelectorAll('button')].find((b) => b.textContent.includes('نسخ رابط PDF'));
-    expect(copyBtn).toBeTruthy();
     await act(async () => {
       copyBtn.click();
     });
@@ -83,42 +83,17 @@ describe('CatalogExportSheet (Option 3 — compact rows)', () => {
       size_names: 'M',
       compact: true,
     });
-    expect(writeText).toHaveBeenCalledWith(expect.stringContaining('/p/abc12345.pdf'));
-    expect(onSuccess).toHaveBeenCalledWith('تم نسخ رابط الكتالوج');
-  });
+    expect(container.querySelector('input[readonly]')?.value).toContain('/p/abc12345.pdf');
 
-  it('calls navigator.share with generated JPEG files when clicking مشاركة كصور', async () => {
-    mockCatalogApi.exportProductsImages.mockResolvedValue({
-      token: 'img12345',
-      pages: ['/static/temp/shared_catalogs/img12345/page_01.jpg'],
-      count: 1,
-    });
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      blob: async () => new Blob(['fake-jpg'], { type: 'image/jpeg' }),
-    });
-    const shareMock = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, 'share', { value: shareMock, configurable: true });
-    Object.defineProperty(navigator, 'canShare', { value: () => true, configurable: true });
-
-    const onClose = vi.fn();
+    // إغلاق ثم إعادة فتح لـ PDF جديد — يجب اختفاء الرابط السابق تماماً
     await act(async () => {
-      root.render(<CatalogExportSheet isOpen filters={{}} onClose={onClose} />);
+      root.render(<CatalogExportSheet isOpen={false} filters={{}} onClose={() => {}} />);
     });
-
-    const shareBtn = [...container.querySelectorAll('button')].find((b) => b.textContent.includes('مشاركة كصور'));
     await act(async () => {
-      shareBtn.click();
+      root.render(<CatalogExportSheet isOpen filters={{ catalog_ids: '2' }} onClose={() => {}} />);
     });
     await flush();
 
-    expect(mockCatalogApi.exportProductsImages).toHaveBeenCalledWith({ compact: false });
-    expect(shareMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        title: 'كتالوج بيلاجو',
-        files: expect.arrayContaining([expect.any(File)]),
-      })
-    );
-    expect(onClose).toHaveBeenCalled();
+    expect(container.querySelector('input[readonly]')).toBeFalsy();
   });
 });
