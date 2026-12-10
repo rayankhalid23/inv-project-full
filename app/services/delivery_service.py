@@ -16,6 +16,7 @@ from app.schemas.order_schema import (
     SalesReturnExchangeCreate,
 )
 from app.services.audit_service import create_order_action_log
+from app.services.order_search import build_order_search_filter
 
 
 ACTIVE_DELIVERY_STATUSES = ("assigned", "picked_up", "on_hold")
@@ -375,17 +376,7 @@ def get_driver_orders_logic(
             q = q.filter(Order.delivery_status == delivery_filter)
 
     if search and search.strip():
-        clean = _translate_arabic_digits(search.strip())
-        raw_like = f"%{search.strip()}%"
-        clean_like = f"%{clean}%"
-        conds = [
-            Order.customer_name.ilike(raw_like),
-            Order.address.ilike(raw_like),
-            func.cast(Order.customer_phones, String).ilike(clean_like),
-        ]
-        if clean.isdigit():
-            conds.append(Order.id == int(clean))
-        q = q.filter(or_(*conds))
+        q = q.filter(build_order_search_filter(search, include_extended_fields=False))
 
     orders = q.order_by(Order.updated_at.desc(), Order.created_at.desc()).limit(200).all()
     return {

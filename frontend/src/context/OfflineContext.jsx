@@ -46,6 +46,13 @@ export const OfflineProvider = ({ children }) => {
         // الجلسة منتهية: العمليات محفوظة ولم تُفقد، لكنها تحتاج تسجيل دخول لرفعها
         if (result.authRequired) {
           toast.error('انتهت صلاحية الجلسة. عملياتك محفوظة — سجّل الدخول لرفعها.', { duration: 8000 });
+        } else if (Array.isArray(result.droppedActions) && result.droppedActions.length > 0) {
+          const summary = result.droppedActions
+            .map((a) => `• ${a.description}: ${a.reason}`)
+            .join('\n');
+          toast.error(`لم يتم حفظ ${result.droppedActions.length} عملية أوفلاين من السيرفر:\n${summary}`, { duration: 12000 });
+        } else if (result.failedCount > 0) {
+          toast.error(`تعذّر رفع ${result.failedCount} عملية. ستبقى محفوظة وسيُعاد المحاولة لاحقاً.`, { duration: 6000 });
         }
       } catch (err) {
         toast.dismiss(loadingToast);
@@ -191,13 +198,21 @@ export const OfflineProvider = ({ children }) => {
 
       if (result.authRequired) {
         toast.error('انتهت صلاحية الجلسة. عملياتك محفوظة — سجّل الدخول لرفعها.', { duration: 8000 });
-      } else if (result.successCount > 0) {
-        toast.success(`تمت المزامنة بنجاح! تم رفع ${result.successCount} عملية للسيرفر.`);
-      } else if (result.failedCount > 0) {
-        // لا نقول "كل شيء متزامن" بينما هناك عمليات فشلت فعلاً
-        toast.error(`تعذّر رفع ${result.failedCount} عملية. ستبقى محفوظة وسيُعاد المحاولة تلقائياً.`, { duration: 6000 });
       } else {
-        toast.success('جميع البيانات متزامنة مع السيرفر بالكامل.');
+        if (result.successCount > 0) {
+          toast.success(`تمت المزامنة بنجاح! تم رفع ${result.successCount} عملية للسيرفر.`);
+        }
+        if (Array.isArray(result.droppedActions) && result.droppedActions.length > 0) {
+          const summary = result.droppedActions
+            .map((a) => `• ${a.description}: ${a.reason}`)
+            .join('\n');
+          toast.error(`رفض السيرفر ${result.droppedActions.length} عملية (يرجى مراجعتها وإعادة إدخالها):\n${summary}`, { duration: 12000 });
+        } else if (result.failedCount > 0) {
+          // لا نقول "كل شيء متزامن" بينما هناك عمليات فشلت فعلاً
+          toast.error(`تعذّر رفع ${result.failedCount} عملية. ستبقى محفوظة وسيُعاد المحاولة تلقائياً.`, { duration: 6000 });
+        } else if (result.successCount === 0) {
+          toast.success('جميع البيانات متزامنة مع السيرفر بالكامل.');
+        }
       }
     } catch (err) {
       console.error('Manual sync error:', err);

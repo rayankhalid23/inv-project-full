@@ -112,6 +112,20 @@ function StatusIcon({ status }) {
 }
 
 // ========= الصفحة الرئيسية =========
+// قيمة خاصة في فلتر "الموظف" تعني: طلبات المتجر الإلكتروني (order_source = storefront)
+const STOREFRONT_FILTER_VALUE = 'storefront';
+
+// تحويل قيمة فلتر الموظف إلى معاملات الـ API (موظف محدد، أو مصدر المتجر، أو لا شيء)
+function getEmployeeFilterParams(filterValue) {
+  if (filterValue === STOREFRONT_FILTER_VALUE) {
+    return { employee_id: undefined, order_source: 'storefront' };
+  }
+  if (filterValue !== 'الكل') {
+    return { employee_id: Number(filterValue), order_source: undefined };
+  }
+  return { employee_id: undefined, order_source: undefined };
+}
+
 export default function SalesPage() {
   const { user } = useAuth();
   const canFilterOrdersByEmployee = Number(user?.role_id) === 1 || Number(user?.role_id) === 2;
@@ -447,10 +461,10 @@ const handleScanProduct = async (barcodeValue) => {
 
 
 
-  // تفعيل البحث المؤجل (Debounce) لمنع تكرار الطلبات أثناء الكتابة
+  // تفعيل البحث المؤجل (Debounce) لمنع تكرار الطلبات أثناء الكتابة مع إزالة محارف واتساب المخفية (U+200F وغيرها)
   useEffect(() => {
     const handler = setTimeout(() => {
-      setDebouncedSearch(searchQuery.trim());
+      setDebouncedSearch(searchQuery.replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, '').trim());
     }, 350);
     return () => clearTimeout(handler);
   }, [searchQuery]);
@@ -458,11 +472,12 @@ const handleScanProduct = async (barcodeValue) => {
   // ========= جلب عدادات الإحصائيات والفلاتر من السيرفر (لا تتصفر عند التنقل بين التبويبات أو البحث) =========
   const fetchOrderCounts = useCallback(async () => {
     const seq = ++countsSeqRef.current;
-    const employeeIdParam = filterEmployee !== 'الكل' ? Number(filterEmployee) : undefined;
+    const { employee_id: employeeIdParam, order_source: orderSourceParam } = getEmployeeFilterParams(filterEmployee);
     const dateParam = filterDate || undefined;
     const counts = await orderApi.getOrderSummaryCounts({
       employee_id: employeeIdParam,
       date_filter: dateParam,
+      order_source: orderSourceParam,
     });
     if (seq === countsSeqRef.current && counts) {
       setOrderCounts(counts);
@@ -482,7 +497,7 @@ const handleScanProduct = async (barcodeValue) => {
     try {
       const statusParam = activeFilter !== 'الكل' ? activeFilter : undefined;
       const searchParam = debouncedSearch || undefined;
-      const employeeIdParam = filterEmployee !== 'الكل' ? Number(filterEmployee) : undefined;
+      const { employee_id: employeeIdParam, order_source: orderSourceParam } = getEmployeeFilterParams(filterEmployee);
       const dateParam = filterDate || undefined;
       const data = await orderApi.getOrders({
         skip: 0,
@@ -491,6 +506,7 @@ const handleScanProduct = async (barcodeValue) => {
         search: searchParam,
         employee_id: employeeIdParam,
         date_filter: dateParam,
+        order_source: orderSourceParam,
       });
       if (seq !== fetchSeqRef.current) return;
       const orderList = Array.isArray(data) ? data : [];
@@ -517,7 +533,7 @@ const handleScanProduct = async (barcodeValue) => {
     try {
       const statusParam = activeFilter !== 'الكل' ? activeFilter : undefined;
       const searchParam = debouncedSearch || undefined;
-      const employeeIdParam = filterEmployee !== 'الكل' ? Number(filterEmployee) : undefined;
+      const { employee_id: employeeIdParam, order_source: orderSourceParam } = getEmployeeFilterParams(filterEmployee);
       const dateParam = filterDate || undefined;
       const nextBatch = await orderApi.getOrders({
         skip: orders.length,
@@ -526,6 +542,7 @@ const handleScanProduct = async (barcodeValue) => {
         search: searchParam,
         employee_id: employeeIdParam,
         date_filter: dateParam,
+        order_source: orderSourceParam,
       });
       const newOrders = Array.isArray(nextBatch) ? nextBatch : [];
       if (newOrders.length < 200) {
@@ -671,18 +688,61 @@ const handleScanProduct = async (barcodeValue) => {
     return () => { document.body.style.overflow = ''; };
   }, [isCreateOpen, isEditOpen, isDetailOpen]);
 
-  // ========= فلترة الطلبات محلياً =========
-  const filteredOrders = useMemo(() => {
-    return orders.filter(order => {
-      const name   = (order.customer_name || '').toLowerCase();
-      const id     = String(order.id || '');
-      const phones = Array.isArray(order.customer_phones)
-        ? order.customer_phones.join(' ')
-        : (order.customer_phones || '');
-      const q = searchQuery.toLowerCase();
+  // ========= فلترة الطلبات محلياً (متطابقة مع تطبيع السيرفر للغة العربية وأرقام +218 و #ID) =========
+  const stripInvisible = (val) => String(val || '').replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, '');
 
-      // 1. مطابقة البحث: إذا كانت النتائج قادمة من السيرفر استناداً للبحث نعتبرها مطابقة، مع توفير فلترة لحظية أثناء الكتابة
-      const matchSearch = !q || (debouncedSearch && q === debouncedSearch.toLowerCase()) || name.includes(q) || id.includes(q) || phones.includes(q);
+  const normalizeSearchText = (val) => {
+    return stripInvisible(val)
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+      .replace(/[\u064b-\u065f\u0670\u0640]/g, '')
+      .replace(/[أإآٱ]/g, 'ا')
+      .replace(/ة/g, 'ه')
+      .replace(/ى/g, 'ي')
+      .trim()
+      .toLowerCase();
+  };
+
+  const extractPhoneCore = (val) => {
+    const clean = stripInvisible(val)
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
+    if (/[a-zA-Z\u0621-\u064A]/.test(clean)) return '';
+    const digits = clean.replace(/\D+/g, '');
+    if (digits.length < 4) return '';
+    if (digits.startsWith('00218') && digits.length > 5) return digits.slice(5).replace(/^0+/, '');
+    if (digits.startsWith('218') && digits.length >= 10) return digits.slice(3).replace(/^0+/, '');
+    if (digits.startsWith('09') && digits.length >= 6) return digits.slice(1);
+    return digits;
+  };
+
+  const filteredOrders = useMemo(() => {
+    const qTrim = stripInvisible(searchQuery).trim();
+    const qNorm = normalizeSearchText(qTrim);
+    const debouncedTrim = stripInvisible(debouncedSearch).trim();
+    const qId = qNorm.replace(/^#/, '').trim();
+    const qPhoneCore = extractPhoneCore(qTrim);
+
+    return orders.filter(order => {
+      const name     = normalizeSearchText(order.customer_name);
+      const address  = normalizeSearchText(order.address);
+      const tracking = normalizeSearchText(order.tracking_number);
+      const id       = String(order.id || '');
+      const phonesRaw = Array.isArray(order.customer_phones)
+        ? order.customer_phones.join(' ')
+        : String(order.customer_phones || '');
+      const phonesCompact = phonesRaw.replace(/[\s-]+/g, '');
+
+      // 1. مطابقة البحث: إذا كانت النتائج قادمة من السيرفر لنفس النص (بعد trim) نعتبرها مطابقة، مع فلترة لحظية ذكية أثناء الكتابة
+      const matchSearch =
+        !qNorm ||
+        (debouncedTrim && qTrim.toLowerCase() === debouncedTrim.toLowerCase()) ||
+        name.includes(qNorm) ||
+        address.includes(qNorm) ||
+        tracking.includes(qNorm) ||
+        (qId && id.includes(qId)) ||
+        phonesCompact.includes(qNorm.replace(/[\s-]+/g, '')) ||
+        (qPhoneCore && phonesCompact.includes(qPhoneCore));
       
       // 2. 🔥 مطابقة الفلتر الذكي المحدث لحالة التوصيل الشاملة + تحت الانتظار
       let matchFilter = activeFilter === 'الكل' || order.status === activeFilter;
@@ -984,7 +1044,9 @@ const handleScanProduct = async (barcodeValue) => {
         resetCreateForm();
         showToast(`أوفلاين: تم حفظ الطلب محلياً! سيتم رفعه تلقائياً عند الاتصال 📡`, 'warning');
       } else {
-        const backendMessage = err.response?.data?.message || err.message || 'حدث خطأ أثناء إنشاء الطلب';
+        const backendMessage = typeof err === 'string'
+          ? err
+          : (err.response?.data?.detail || err.response?.data?.message || err.message || 'حدث خطأ أثناء إنشاء الطلب');
         showToast(backendMessage, 'error');
       }
     } finally {
@@ -1848,6 +1910,7 @@ const updateEditVariantQty = (variantId, qty) => {
                     className="block w-full h-10 pr-8 pl-2 border border-slate-200 rounded-xl text-xs bg-slate-50/70 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#800000]/10 focus:border-[#800000] transition-all text-slate-700 font-bold"
                   >
                     <option value="الكل">كل الموظفين</option>
+                    <option value={STOREFRONT_FILTER_VALUE}>المتجر الإلكتروني</option>
                     {employeesList.map(emp => (
                       <option key={emp.id} value={String(emp.id)}>{emp.name}</option>
                     ))}
@@ -1912,6 +1975,29 @@ const updateEditVariantQty = (variantId, qty) => {
             )}
           </div>
 
+          {/* تنبيه ذكي عند وجود بحث مع فلاتر نشطة قد تخفي الطلبية المطلوبة */}
+          {searchQuery.trim() && (activeFilter !== 'الكل' || filterEmployee !== 'الكل' || filterDate) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800">
+              <span>
+                البحث محصور حالياً داخل الفلاتر النشطة
+                {activeFilter !== 'الكل' ? ` (الحالة: ${activeFilter})` : ''}
+                {filterDate ? ` (التاريخ: ${filterDate})` : ''}
+                .
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveFilter('الكل');
+                  setFilterEmployee('الكل');
+                  setFilterDate('');
+                }}
+                className="font-bold text-[#800000] hover:underline whitespace-nowrap"
+              >
+                بحث في كل الطلبات
+              </button>
+            </div>
+          )}
+
           {/* شريط تبويبات الحالات مع مسافات واضحة وتصميم مريح على الهاتف والديسكتوب */}
           <div className="flex gap-2 sm:gap-2.5 overflow-x-auto pb-1.5 pt-0.5 scrollbar-none items-center">
             {['الكل', 'معلق', 'قيد التجهيز', 'تم التجهيز', 'تم اسناده للتوصيل', 'تحت الانتظار', 'تم التوصيل', 'ملغي'].map(tab => {
@@ -1962,12 +2048,27 @@ const updateEditVariantQty = (variantId, qty) => {
                     : 'لم يتم إنشاء أي طلب بعد. ابدأ بإنشاء أول طلب مبيعات.'}
                 </p>
               </div>
-              <button
-                onClick={openCreateOrderModal}
-                className="text-xs bg-[#6b1d2f] text-white border border-[#6b1d2f] px-4 py-2 rounded-lg font-bold transition-all hover:bg-[#541624]"
-              >
-                إنشاء طلب جديد
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {searchQuery.trim() && (activeFilter !== 'الكل' || filterEmployee !== 'الكل' || filterDate) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveFilter('الكل');
+                      setFilterEmployee('الكل');
+                      setFilterDate('');
+                    }}
+                    className="text-xs bg-amber-50 text-amber-800 border border-amber-300 px-4 py-2 rounded-lg font-bold transition-all hover:bg-amber-100"
+                  >
+                    البحث في كل الحالات والتواريخ
+                  </button>
+                )}
+                <button
+                  onClick={openCreateOrderModal}
+                  className="text-xs bg-[#6b1d2f] text-white border border-[#6b1d2f] px-4 py-2 rounded-lg font-bold transition-all hover:bg-[#541624]"
+                >
+                  إنشاء طلب جديد
+                </button>
+              </div>
             </div>
           ) : (
             <>

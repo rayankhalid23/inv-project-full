@@ -48,6 +48,19 @@ api.interceptors.request.use((config) => {
     return config;
 });
 
+const wrapApiError = (error, fallbackMessage) => {
+    const detail = error.response?.data?.detail || error.response?.data?.message;
+    const msg = typeof detail === 'string' && detail.trim()
+        ? detail
+        : fallbackMessage;
+    const wrapped = new Error(msg);
+    wrapped.response = error.response;
+    wrapped.request = error.request;
+    wrapped.code = error.code;
+    wrapped.isAxiosError = error.isAxiosError;
+    return wrapped;
+};
+
 export const orderApi = {
 
     /**
@@ -65,6 +78,7 @@ export const orderApi = {
                     search: params.search || undefined,
                     employee_id: params.employee_id || undefined,
                     date_filter: params.date_filter || undefined,
+                    order_source: params.order_source || undefined,
                 },
             });
             // الـ Backend يرجع order_id بدلاً من id، لذا نُعيد تعيينها
@@ -91,6 +105,7 @@ export const orderApi = {
                 params: {
                     employee_id: params.employee_id || undefined,
                     date_filter: params.date_filter || undefined,
+                    order_source: params.order_source || undefined,
                 },
             });
             return response.data || null;
@@ -132,7 +147,7 @@ export const orderApi = {
             return { ...d, status: mapStatusToArabic(d.status) };
         } catch (error) {
             console.error('Error creating order:', error.response?.data || error.message);
-            throw error.response?.data?.detail || 'حدث خطأ أثناء إنشاء الطلب.';
+            throw wrapApiError(error, 'حدث خطأ أثناء إنشاء الطلب.');
         }
     },
 
@@ -152,7 +167,7 @@ export const orderApi = {
             return response.data;
         } catch (error) {
             console.error('Error executing quick sale:', error.response?.data || error.message);
-            throw error.response?.data?.detail || 'حدث خطأ أثناء تنفيذ البيع السريع.';
+            throw wrapApiError(error, 'حدث خطأ أثناء تنفيذ البيع السريع.');
         }
     },
 

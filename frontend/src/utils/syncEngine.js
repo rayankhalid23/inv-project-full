@@ -45,6 +45,7 @@ export const runAutoSync = async (onProgressCallback) => {
 
   let successCount = 0;
   let failedCount = 0;
+  const droppedActions = [];
 
   try {
     for (const item of actions) {
@@ -295,7 +296,18 @@ export const runAutoSync = async (onProgressCallback) => {
         // في هذه الحالات نحذف العملية من الطابور حتى لا تعلق للأبد
         const UNRECOVERABLE_STATUSES = [400, 404, 409, 422];
         if (UNRECOVERABLE_STATUSES.includes(status)) {
-          console.warn(`[SyncEngine] تسوية العملية نهائياً وتفريغها من الطابور (HTTP ${status}):`, item.id, item.description);
+          const reason =
+            typeof error.response?.data?.detail === 'string'
+              ? error.response.data.detail
+              : (error.response?.data?.message || error.message || `خطأ HTTP ${status}`);
+          console.warn(`[SyncEngine] تسوية العملية نهائياً وتفريغها من الطابور (HTTP ${status}):`, item.id, item.description, reason);
+          droppedActions.push({
+            id: item.id,
+            type: item.type,
+            description: item.description || item.type,
+            status,
+            reason,
+          });
           await removePendingAction(item.id);
         } else {
           console.warn(`[SyncEngine] إبقاء العملية للمحاولة لاحقاً (HTTP ${status ?? 'network'}):`, item.id, item.description);
@@ -307,7 +319,8 @@ export const runAutoSync = async (onProgressCallback) => {
       status: 'completed',
       total: actions.length,
       successCount,
-      failedCount
+      failedCount,
+      droppedActions,
     };
   } finally {
     isSyncingActive = false;

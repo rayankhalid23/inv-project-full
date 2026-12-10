@@ -41,6 +41,7 @@ from app.models.order import Order, OrderItem, OrderAction
 from app.models.inventory import Product, ProductVariant
 from app.schemas.order_schema import OrderCreate, OrderUpdate, DeliveryAssignRequest, DarbShipmentCreateRequest
 from app.services.customer_validation import customer_name_error, clean_customer_name
+from app.services.order_search import build_order_search_filter
 
 logger = logging.getLogger(__name__)
 
@@ -1257,8 +1258,12 @@ def _apply_employee_and_date_filter(
     query,
     employee_id: Optional[int] = None,
     date_filter: Optional[str] = None,
+    order_source: Optional[str] = None,
 ):
-    """تطبيق فلترة الموظف (مبيعات / مخزن / توصيل) والتاريخ (YYYY-MM-DD) بشكل موحّد."""
+    """تطبيق فلترة الموظف (مبيعات / مخزن / توصيل) والتاريخ (YYYY-MM-DD) ومصدر الطلب بشكل موحّد."""
+    if order_source and order_source.strip():
+        query = query.filter(Order.order_source == order_source.strip())
+
     target_date = None
     day_start = None
     day_end = None
@@ -1317,6 +1322,7 @@ def get_orders_summary_counts_logic(
     db: Session,
     employee_id: Optional[int] = None,
     date_filter: Optional[str] = None,
+    order_source: Optional[str] = None,
 ) -> Dict[str, int]:
     """
     حساب عدادات حالات الطلبات والإحصائيات مباشرة من قاعدة البيانات في استعلام واحد.
@@ -1354,7 +1360,9 @@ def get_orders_summary_counts_logic(
         func.coalesce(func.sum(case((Order.order_kind == 'mixed', 1), else_=0)), 0).label("mixed"),
     ).filter(Order.deleted_at.is_(None))
 
-    q = _apply_employee_and_date_filter(db, q, employee_id=employee_id, date_filter=date_filter)
+    q = _apply_employee_and_date_filter(
+        db, q, employee_id=employee_id, date_filter=date_filter, order_source=order_source,
+    )
     row = q.one()
 
     return {
@@ -1382,8 +1390,9 @@ def get_orders_comprehensive_logic(
     search: Optional[str] = None,
     employee_id: Optional[int] = None,
     date_filter: Optional[str] = None,
+    order_source: Optional[str] = None,
 ):
-    """جلب كافة الطلبات مع دعم فلترة متقدمة (الحالة، تحت الانتظار، الموظف، التاريخ، البحث)"""
+    """جلب كافة الطلبات مع دعم فلترة متقدمة (الحالة، تحت الانتظار، الموظف، التاريخ، مصدر الطلب، البحث)"""
     
     # 1. بناء الاستعلام مع استبعاد المحذوفات وجلب كافة العلاقات اللازمة في ضربة واحدة لمنع مشكلة N+1
     query = db.query(Order).filter(Order.deleted_at.is_(None)).options(
@@ -1420,36 +1429,13 @@ def get_orders_comprehensive_logic(
                 query = query.filter(Order.status == status)
 
     # 2.5 فلترة دقيقة حسب الموظف (مبيعات / مخزن / توصيل) والتاريخ (YYYY-MM-DD)
-    query = _apply_employee_and_date_filter(db, query, employee_id=employee_id, date_filter=date_filter)
-    
-    # 3. نظام البحث المتقدم والشامل
+    query = _apply_employee_and_date_filter(
+        db, query, employee_id=employee_id, date_filter=date_filter, order_source=order_source,
+    )
+
+    # 3. نظام البحث المتقدم والشامل (يدعم +218/09، توحيد الحروف العربية، #رقم الطلب، ورقم التتبع)
     if search and search.strip():
-        # تحويل الأرقام العربية-الهندية إلى إنجليزية لضمان مطابقة أرقام الهواتف والـ ID
-        arabic_digits = "٠١٢٣٤٥٦٧٨٩"
-        english_digits = "0123456789"
-        trans_table = str.maketrans(arabic_digits, english_digits)
-        clean_search = search.strip().translate(trans_table)
-
-        search_term_clean = f"%{clean_search}%"
-        search_term_raw = f"%{search.strip()}%"
-
-        conditions = [
-            Order.customer_name.ilike(search_term_raw),
-            Order.social_media_source.ilike(search_term_raw),
-            Order.address.ilike(search_term_raw),
-            # ✅ تحويل العمود JSON إلى String ليعمل بشكل آمن ومطابقة الهواتف
-            func.cast(Order.customer_phones, String).ilike(search_term_clean),
-        ]
-
-        if clean_search != search.strip():
-            conditions.append(func.cast(Order.customer_phones, String).ilike(search_term_raw))
-            conditions.append(Order.customer_name.ilike(search_term_clean))
-        
-        # إذا كان مصطلح البحث عبارة عن رقم فقط، نضيف البحث بكود الطلب (ID)
-        if clean_search.isdigit():
-            conditions.append(Order.id == int(clean_search))
-            
-        query = query.filter(or_(*conditions))
+        query = query.filter(build_order_search_filter(search, include_extended_fields=True))
     
     # 4. تنفيذ الاستعلام
     db_orders = query.order_by(Order.created_at.desc()).offset(skip).limit(limit).all()

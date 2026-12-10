@@ -147,15 +147,17 @@ def read_orders(
     search: Optional[str] = None,
     employee_id: Optional[int] = None,
     date_filter: Optional[str] = None,
+    order_source: Optional[str] = None,
 ):
     orders = get_orders_comprehensive_logic(
-        db=db, 
-        skip=skip, 
-        limit=limit, 
-        status=status, 
+        db=db,
+        skip=skip,
+        limit=limit,
+        status=status,
         search=search,
         employee_id=employee_id,
         date_filter=date_filter,
+        order_source=order_source,
     )
     return orders
 
@@ -165,12 +167,14 @@ def read_orders_summary_counts(
     db: Session = Depends(get_db),
     employee_id: Optional[int] = None,
     date_filter: Optional[str] = None,
+    order_source: Optional[str] = None,
 ):
     """جلب عدادات الإحصائيات والفلاتر الكاملة من قاعدة البيانات (ثابتة عند التنقل بين الحالات)"""
     return get_orders_summary_counts_logic(
         db=db,
         employee_id=employee_id,
         date_filter=date_filter,
+        order_source=order_source,
     )
 
 

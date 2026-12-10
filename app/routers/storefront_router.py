@@ -763,6 +763,8 @@ def create_public_storefront_order(
         raise HTTPException(status_code=422, detail=name_error)
     customer_name = clean_customer_name(payload.get("customer_name"))
 
+    from app.services.order_search import normalize_libyan_phone_for_storage
+
     raw_phones = payload.get("customer_phones")
     if isinstance(raw_phones, str):
         phones = [raw_phones.strip()] if raw_phones.strip() else []
@@ -773,7 +775,8 @@ def create_public_storefront_order(
     primary_phone = str(payload.get("customer_phone") or "").strip()
     if primary_phone and primary_phone not in phones:
         phones.insert(0, primary_phone)
-    phones = [p[:30] for p in phones][:3]
+    phones = [normalize_libyan_phone_for_storage(p) for p in phones]
+    phones = [p[:30] for p in phones if p][:3]
     if not phones or len(re.sub(r"\D+", "", phones[0])) < 8:
         raise HTTPException(status_code=422, detail="يرجى إدخال رقم هاتف صحيح للتواصل")
 
