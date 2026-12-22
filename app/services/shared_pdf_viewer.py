@@ -16,6 +16,8 @@ import pypdfium2 as pdfium
 
 SHARED_PDF_DIR = os.path.join("static", "temp", "shared_pdfs")
 PAGE_WIDTH_PX = 1080
+# صورة معاينة الرابط تبقى JPEG لأن معاينة المحادثات لا تضمن دعم WebP
+PREVIEW_IMAGE = "preview.jpg"
 
 # مكتبة PDFium ليست آمنة مع الخيوط المتوازية
 _render_lock = threading.Lock()
@@ -32,7 +34,7 @@ def pages_dir_for(token: str) -> str:
 def _list_pages(pages_dir: str) -> list:
     if not os.path.isdir(pages_dir):
         return []
-    return sorted(n for n in os.listdir(pages_dir) if n.endswith(".jpg"))
+    return sorted(n for n in os.listdir(pages_dir) if n.endswith(".webp"))
 
 
 def ensure_page_images(token: str) -> list:
@@ -57,16 +59,21 @@ def ensure_page_images(token: str) -> list:
                 for index in range(len(doc)):
                     page = doc[index]
                     bitmap = page.render(scale=PAGE_WIDTH_PX / page.get_width())
-                    bitmap.to_pil().convert("RGB").save(
-                        os.path.join(tmp_dir, f"{index + 1:03d}.jpg"),
-                        "JPEG", quality=82, optimize=True,
-                    )
+                    image = bitmap.to_pil().convert("RGB")
+                    # WebP أخف من JPEG بأكثر من النصف بنفس المقاس
+                    image.save(os.path.join(tmp_dir, f"{index + 1:03d}.webp"),
+                               "WEBP", quality=75)
+                    if index == 0:
+                        image.save(os.path.join(tmp_dir, PREVIEW_IMAGE),
+                                   "JPEG", quality=80, optimize=True)
                     page.close()
             finally:
                 doc.close()
             # تاريخ المجلد = تاريخ الملف، فيُمسحان معاً في نفس الموعد
             mtime = os.path.getmtime(pdf_path)
             os.utime(tmp_dir, (mtime, mtime))
+            # مجلد قديم بصيغة سابقة (بدون صفحات WebP) يُستبدل
+            shutil.rmtree(pages_dir, ignore_errors=True)
             try:
                 os.rename(tmp_dir, pages_dir)
             except OSError:
@@ -109,7 +116,8 @@ def render_viewer_html(token: str, pages: list, base_url: str) -> str:
     # معاينة الرابط داخل المحادثة
     meta = (
         '<meta property="og:title" content="كتالوج BELLAGIO">\n'
-        f'<meta property="og:image" content="{base_url}{images[0]}">\n'
+        f'<meta property="og:image" content="{base_url}/static/temp/shared_pdfs/'
+        f'{token}_pages/{PREVIEW_IMAGE}">\n'
     )
     lazy = ' loading="lazy"'
     body = "\n".join(

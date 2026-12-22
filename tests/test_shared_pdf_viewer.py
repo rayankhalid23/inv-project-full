@@ -26,8 +26,15 @@ def test_link_shows_pages_as_images(client):
     assert res.status_code == 200
     assert res.headers["content-type"].startswith("text/html")
     assert res.text.count("<img ") == 3
-    assert "og:image" in res.text
-    assert viewer.ensure_page_images("abc1234567") == ["001.jpg", "002.jpg", "003.jpg"]
+    assert "abc1234567_pages/preview.jpg" in res.text
+    assert viewer.ensure_page_images("abc1234567") == ["001.webp", "002.webp", "003.webp"]
+
+
+def test_folder_from_previous_format_is_rebuilt(client):
+    old_dir = viewer.pages_dir_for("abc1234567")
+    os.makedirs(old_dir)
+    open(os.path.join(old_dir, "001.jpg"), "wb").close()
+    assert viewer.ensure_page_images("abc1234567") == ["001.webp", "002.webp", "003.webp"]
 
 
 def test_download_returns_the_pdf(client):
