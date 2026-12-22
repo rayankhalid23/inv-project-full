@@ -16,6 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, HTMLResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 import re
+import traceback
 import anyio
 
 # 1. حل مشكلة Windows
@@ -218,31 +219,39 @@ def status_check():
 
 
 @app.api_route("/p/{token}.pdf", methods=["GET", "HEAD"], include_in_schema=False)
-def serve_shared_catalog_pdf(token: str, request: Request):
-    """عرض ملف PDF المشترك للزبون مباشرةً في المتصفح عبر رابط قصير (/p/<token>.pdf)."""
-    from fastapi.responses import FileResponse
+def serve_shared_catalog_pdf(token: str, request: Request, download: bool = False):
+    """رابط الكتالوج للزبون: صفحة تعرض الصفحات كصور، و?download=1 ينزّل ملف PDF."""
+    from fastapi.responses import FileResponse, HTMLResponse
+    from app.services import shared_pdf_viewer as viewer
+    from app.services.storefront_og import resolve_public_base_url
     if not re.fullmatch(r"[A-Za-z0-9_-]{6,32}", token or ""):
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
-    pdf_path = os.path.join("static", "temp", "shared_pdfs", f"{token}.pdf")
+    pdf_path = viewer.pdf_path_for(token)
     if not os.path.isfile(pdf_path):
-        return JSONResponse(status_code=404, content={"detail": "انتهت صلاحية رابط الكتالوج أو غير موجود"})
-    if request.method == "HEAD":
-        return Response(
-            content=b"",
+        return HTMLResponse(viewer.render_expired_html(), status_code=404,
+                            headers={"Cache-Control": "no-store"})
+
+    pages = []
+    if not download:
+        try:
+            pages = viewer.ensure_page_images(token)
+        except Exception:
+            traceback.print_exc()
+
+    # تنزيل صريح، أو تعذّر توليد الصور: نرسل الملف نفسه
+    if not pages:
+        disposition = "attachment" if download else "inline"
+        return FileResponse(
+            pdf_path,
             media_type="application/pdf",
             headers={
-                "Content-Length": str(os.path.getsize(pdf_path)),
-                "Content-Disposition": 'inline; filename="BELLAGIO_Catalog.pdf"',
+                "Content-Disposition": f'{disposition}; filename="BELLAGIO_Catalog.pdf"',
                 "Cache-Control": "public, max-age=3600",
             },
         )
-    return FileResponse(
-        pdf_path,
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition": 'inline; filename="BELLAGIO_Catalog.pdf"',
-            "Cache-Control": "public, max-age=3600",
-        },
+    return HTMLResponse(
+        viewer.render_viewer_html(token, pages, resolve_public_base_url(request)),
+        headers={"Cache-Control": "no-cache"},
     )
 
 

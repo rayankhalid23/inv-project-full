@@ -31,6 +31,7 @@ from app.services.pdf_generator import generate_catalog_pdf, generate_catalog_im
 from app.crud.inventory_sync import sync_product_metrics
 from app.utils import delete_old_image, save_upload_sync
 
+from app.services.shared_pdf_viewer import ensure_page_images
 from app.services.audit_service import create_system_audit_log,log_product_data_update
 
 
@@ -828,6 +829,11 @@ def export_products_pdf_link(
             display_list=cards, compact=compact
         )
         size_bytes = os.path.getsize(out_path)
+        # نجهّز صور العرض مسبقاً ليفتح الرابط فوراً عند الزبون
+        try:
+            ensure_page_images(token)
+        except Exception:
+            traceback.print_exc()
         create_system_audit_log(
             db=db,
             user_id=current_user.id,
