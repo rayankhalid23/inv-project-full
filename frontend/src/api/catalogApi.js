@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { API_TIMEOUT_MS } from '../utils/netErrors';
+import { attachAuthExpiry } from '../utils/authExpiry';
 
 // 1. إعداد القاعدة الأساسية للطلب لضمان عدم تكرار العناوين
 const API_BASE_URL = window.location.origin; // تأكد من أن هذا هو رابط السيرفر لديك
@@ -10,6 +11,8 @@ const api = axios.create({
     // فتظل مؤشرات التحميل تدور ولا يستطيع المستخدم إغلاق النافذة أو إعادة المحاولة.
     timeout: API_TIMEOUT_MS,
 });
+
+attachAuthExpiry(api);
 
 // 2. "Interceptor" لإضافة التوكن تلقائياً لكل الطلبات بدل تكرار الكود
 api.interceptors.request.use((config) => {

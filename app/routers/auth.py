@@ -6,7 +6,7 @@ from app.core.database import get_db
 from app.crud.auth import authenticate_user
 from app.core.security import create_access_token
 from app.core.database import SessionLocal
-from app.core.config import ACCESS_TOKEN_EXPIRE_MINUTES
+from app.core.config import ACCESS_TOKEN_EXPIRE_MINUTES, NEVER_EXPIRE_ROLE_IDS
 from app.core.login_throttle import login_throttle
 from app.schemas.token import Token
 from app.models.user import User
@@ -51,7 +51,8 @@ def login_for_access_token(
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(
         data={"sub": str(user.id)}, 
-        expires_delta=access_token_expires
+        expires_delta=access_token_expires,
+        never_expires=user.role_id in NEVER_EXPIRE_ROLE_IDS,
     )
 
     role_name = user.role.name if user.role else "بدون رتبة"

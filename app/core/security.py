@@ -22,7 +22,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 from datetime import datetime, timedelta, timezone
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None, never_expires: bool = False):
     to_encode = data.copy()
     
     # استخدام timezone.utc لضمان التوافق العالمي
@@ -33,7 +33,9 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     else:
         expire = now + timedelta(minutes=15)
         
-    to_encode.update({"exp": expire, "iat": now}) # iat هو وقت الإصدار
+    to_encode.update({"iat": now}) # iat هو وقت الإصدار
+    if not never_expires:
+        to_encode["exp"] = expire
     
     try:
         # تأكد أن SECRET_KEY و ALGORITHM مستوردان بشكل صحيح

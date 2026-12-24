@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { API_TIMEOUT_MS } from '../utils/netErrors';
+import { attachAuthExpiry } from '../utils/authExpiry';
 import { FALLBACK_DARB_CITIES } from '../constants/darbAssabilFallback';
 
 // ========= خريطة تحويل حالات الطلب من الإنجليزية إلى العربية =========
@@ -40,6 +41,8 @@ export const STATUS_MAP_REVERSE = {
 const API_BASE_URL = window.location.origin;
 
 const api = axios.create({ baseURL: API_BASE_URL, timeout: API_TIMEOUT_MS });
+
+attachAuthExpiry(api);
 
 // إضافة التوكن تلقائياً لكل الطلبات
 api.interceptors.request.use((config) => {
