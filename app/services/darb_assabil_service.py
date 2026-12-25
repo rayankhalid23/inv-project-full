@@ -608,28 +608,39 @@ class DarbAssabilService:
             contact_id = self.account_id
 
         # 2. إعداد المنتجات (الحقول المسموحة: title, quantity, amount, currency, isChargeable, allowInspection, allowTesting)
+        is_replacement = bool(order_data.get("isReplacement", False))
         formatted_products = []
         for p in order_data.get("products", []):
+            raw_amount = float(p.get("amount", 0) or 0)
+            if is_replacement:
+                # قاعدة درب السبيل الصارمة: شحنة الاستبدال لا تقبل أي منتج قابل للتحصيل
+                # ("A replacement shipment cannot contain chargeable products!")
+                amt = 0.0
+                chargeable = False
+            else:
+                amt = max(0.0, raw_amount)
+                chargeable = bool(p.get("isChargeable", amt > 0)) and amt > 0
             product_entry = {
                 "title": str(p.get("title") or "منتج"),
                 "quantity": int(p.get("quantity", 1)),
                 "allowInspection": True,
                 "allowTesting": True,
-                "amount": float(p.get("amount", 0)),
+                "amount": amt,
                 "currency": str(p.get("currency", "lyd")).lower(),
-                "isChargeable": bool(p.get("isChargeable", True)),
+                "isChargeable": chargeable,
             }
             formatted_products.append(product_entry)
 
         if not formatted_products:
+            fallback_amt = 0.0 if is_replacement else max(0.0, float(order_data.get("total_amount", 0) or 0))
             formatted_products.append({
                 "title": f"طلب رقم #{order_data.get('order_id', '')}",
                 "quantity": 1,
                 "allowInspection": True,
                 "allowTesting": True,
-                "amount": float(order_data.get("total_amount", 0)),
+                "amount": fallback_amt,
                 "currency": "lyd",
-                "isChargeable": True,
+                "isChargeable": (not is_replacement) and fallback_amt > 0,
             })
 
         # 3. معرف الباقة — fallback للخدمة الرجالية (ID حقيقي من درب السبيل)
@@ -670,6 +681,8 @@ class DarbAssabilService:
             "products": formatted_products,
             "notes": notes_val,
         }
+        if is_replacement:
+            payload["isReplacement"] = True
 
         # 5. طباعة وتسجيل الـ payload كاملاً بصيغة JSON قبل الإرسال مباشرة
         payload_json_str = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -732,6 +745,92 @@ class DarbAssabilService:
             "message": f"تعذر إرسال الشحنة لشركة درب السبيل: {last_error}",
             "status_code": last_status,
         }
+
+    def get_shipment_by_id(self, shipment_id: str) -> Optional[Dict[str, Any]]:
+        """
+        جلب تفاصيل شحنة محددة من درب السبيل عبر معرفها (GET /api/local/shipments/{shipment_id}).
+        يُستخدم للتحقق من اكتمال الشحنة الأصلية ومطابقة معرفات منتجاتها قبل إنشاء طلب راجع.
+        """
+        if not self.api_key or not shipment_id:
+            return None
+        try:
+            url = f"{self.base_url}/api/local/shipments/{str(shipment_id).strip()}"
+            res = requests.get(url, headers=self._get_headers(), timeout=self.timeout)
+            if res.status_code != 200:
+                logger.warning(f"[DARB ASSABIL] GET shipment {shipment_id} أعاد {res.status_code}: {res.text[:300]}")
+                return None
+            data = res.json().get("data")
+            if isinstance(data, dict):
+                results = data.get("results")
+                if isinstance(results, list) and results:
+                    return results[0]
+                if data.get("_id"):
+                    return data
+        except Exception as e:
+            logger.warning(f"[DARB ASSABIL] تعذر جلب الشحنة {shipment_id}: {e}")
+        return None
+
+    def request_return_shipment(
+        self,
+        parent_shipment_id: str,
+        products: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """
+        إنشاء طلب راجع رسمي في درب السبيل لشحنة أصلية مكتملة
+        (POST /api/local/shipments/request/return/{parent_shipment_id}).
+        تنبيه: درب السبيل يخصم قيمة الاسترداد والشحن من المحفظة عند تنفيذ الراجع.
+        """
+        if not self.api_key:
+            err_msg = "مفتاح API الخاص بدرب السبيل غير مضبوط في ملف الإعدادات (.env)"
+            return {"success": False, "error": err_msg, "message": err_msg}
+        if not parent_shipment_id or not products:
+            err_msg = "بيانات الشحنة الأصلية أو المنتجات الراجعة غير مكتملة"
+            return {"success": False, "error": err_msg, "message": err_msg}
+
+        payload = {
+            "products": [
+                {"_id": str(p["_id"]), "quantity": int(p["quantity"])}
+                for p in products
+                if p.get("_id") and int(p.get("quantity") or 0) > 0
+            ]
+        }
+        if not payload["products"]:
+            err_msg = "لم يتم تحديد أي منتج صالح للإرجاع في درب السبيل"
+            return {"success": False, "error": err_msg, "message": err_msg}
+
+        url = f"{self.base_url}/api/local/shipments/request/return/{str(parent_shipment_id).strip()}"
+        try:
+            logger.info(f"[DARB ASSABIL] Requesting return shipment for parent {parent_shipment_id}: {payload}")
+            res = requests.post(url, headers=self._get_headers(), json=payload, timeout=self.timeout)
+            if res.status_code in (200, 201):
+                res_json = res.json()
+                data = res_json.get("data", {}) if isinstance(res_json, dict) else {}
+                tracking_number = data.get("reference") or data.get("trackingNumber") or data.get("_id")
+                shipment_id = data.get("_id") or str(data.get("id", ""))
+                return {
+                    "success": True,
+                    "tracking_number": str(tracking_number) if tracking_number else None,
+                    "shipment_id": str(shipment_id) if shipment_id else None,
+                    "message": f"تم إنشاء طلب الراجع في درب السبيل بنجاح برقم تتبع: {tracking_number}",
+                    "raw_response": res_json,
+                }
+            last_error = res.text
+            try:
+                msgs = res.json().get("messages", [])
+                if msgs and isinstance(msgs, list):
+                    last_error = " | ".join(m.get("message", "") for m in msgs if isinstance(m, dict))
+            except Exception:
+                pass
+            return {
+                "success": False,
+                "error": f"خطأ من درب السبيل ({res.status_code}): {last_error}",
+                "message": f"تعذر إنشاء طلب الراجع في درب السبيل: {last_error}",
+                "status_code": res.status_code,
+            }
+        except requests.exceptions.Timeout:
+            return {"success": False, "error": "انتهت مهلة الاتصال بخادم درب السبيل (Timeout)", "status_code": 504}
+        except Exception as e:
+            return {"success": False, "error": f"تعذر الاتصال بخادم درب السبيل: {str(e)}", "status_code": 500}
 
 
 # كائن الخدمة العام للاستخدام في جميع أنحاء النظام

@@ -879,13 +879,27 @@ def create_sales_return_exchange_logic(
             picked_up_at = datetime.now()
 
         mode_label = {"return": "استرجاع", "exchange": "استبدال", "mixed": "استبدال وراجع"}[mode]
-        note_prefix = f"طلب {mode_label} مرتبط بالطلب #{parent_order.id}"
+        return_qty_total = sum(
+            int(it.quantity or 0)
+            for it in new_order_items
+            if (it.item_direction or "outbound") == "inbound_return"
+        )
+        from app.services.order_service import build_return_exchange_summary_note
+        summary_note = build_return_exchange_summary_note(
+            order_kind=mode,
+            outbound_sum=float(outbound_sum),
+            inbound_sum=float(inbound_sum),
+            return_qty=return_qty_total,
+        )
+        note_prefix = f"طلب {mode_label} مرتبط بالطلب #{parent_order.id} | {summary_note}"
         combined_notes = f"{note_prefix} — {payload.notes.strip()}" if (payload.notes and payload.notes.strip()) else note_prefix
 
         child_order = Order(
             customer_name=parent_order.customer_name,
             customer_phones=parent_order.customer_phones,
             address=parent_order.address,
+            customer_city=getattr(parent_order, "customer_city", None),
+            customer_area=getattr(parent_order, "customer_area", None),
             social_media_source=parent_order.social_media_source,
             notes=combined_notes,
             total_price=net_total,

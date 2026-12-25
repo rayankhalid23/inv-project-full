@@ -484,6 +484,191 @@ class TestDarbCitiesAndCoverage(unittest.TestCase):
         self.assertEqual(payload["to"]["area"], "العقيلة")
 
 
+class TestDarbReturnAndExchangeFlows(unittest.TestCase):
+    """
+    اختبارات شاملة لطلبات الاستبدال والراجع والاستبدال+راجع مع درب السبيل (mocked بالكامل).
+    """
+
+    def _make_item(self, name, color, size, qty, price, direction="outbound"):
+        item = MagicMock()
+        item.deleted_at = None
+        item.quantity = qty
+        item.price_at_order = price
+        item.item_direction = direction
+        item.product = MagicMock()
+        item.product.name = name
+        item.variant = MagicMock()
+        item.variant.color = MagicMock()
+        item.variant.color.color_name = color
+        item.variant.size = MagicMock()
+        item.variant.size.name = size
+        return item
+
+    def _make_order(self, order_kind, items, parent_order_id=100, notes=""):
+        order = MagicMock()
+        order.id = 500
+        order.order_kind = order_kind
+        order.parent_order_id = parent_order_id
+        order.customer_name = "عميل اختبار"
+        order.customer_phones = ["0911111111"]
+        order.address = "شارع النصر"
+        order.notes = notes
+        order.total_price = 0
+        order.items = items
+        order.status = "prepared"
+        return order
+
+    def _make_shipment_req(self, area="الظهرة", notes=None):
+        from app.schemas.order_schema import DarbShipmentCreateRequest
+        return DarbShipmentCreateRequest(
+            service=VALID_SERVICE_ID,
+            city="طرابلس",
+            area=area,
+            address="شارع النصر",
+            paymentBy="receiver",
+            delivery_gender="رجالي",
+            notes=notes,
+        )
+
+    def test_exchange_same_price_sends_only_outbound_and_is_replacement_true(self):
+        from app.services.order_service import _build_darb_shipment_payload
+        order = self._make_order("exchange", [
+            self._make_item("بدلة قديمة", "أزرق", "سنة", 1, 165, "inbound_return"),
+            self._make_item("بدلة جديدة", "أحمر", "سنتين", 1, 165, "outbound"),
+        ])
+        data = _build_darb_shipment_payload(order, self._make_shipment_req())
+        self.assertIs(data["isReplacement"], True)
+        self.assertEqual(len(data["products"]), 1)
+        self.assertIn("بدلة جديدة", data["products"][0]["title"])
+        self.assertEqual(data["products"][0]["amount"], 0.0)
+        self.assertIs(data["products"][0]["isChargeable"], False)
+        self.assertIn("راجع من الزبون: 1 قطعة", data["notes"])
+        self.assertIn("فرق السعر: 0 د.ل", data["notes"])
+
+        # تأكيد وصول isReplacement=True في الـ JSON النهائي لدرب السبيل
+        sent = _build_payload_via_mock(data)
+        self.assertIs(sent.get("isReplacement"), True)
+        self.assertEqual(sent["products"][0]["amount"], 0.0)
+        self.assertIs(sent["products"][0]["isChargeable"], False)
+
+    def test_exchange_cheaper_replacement_is_replacement_true_and_negative_diff_in_note(self):
+        from app.services.order_service import _build_darb_shipment_payload
+        order = self._make_order("exchange", [
+            self._make_item("فستان قديم", "وردي", "3 سنوات", 1, 200, "inbound_return"),
+            self._make_item("فستان جديد", "أبيض", "3 سنوات", 1, 170, "outbound"),
+        ])
+        data = _build_darb_shipment_payload(order, self._make_shipment_req())
+        self.assertIs(data["isReplacement"], True)
+        self.assertEqual(len(data["products"]), 1)
+        self.assertEqual(data["products"][0]["amount"], 0.0)
+        self.assertIs(data["products"][0]["isChargeable"], False)
+        self.assertIn("راجع من الزبون: 1 قطعة", data["notes"])
+        self.assertIn("فرق السعر: -30 د.ل (يُرد للزبون)", data["notes"])
+
+    def test_exchange_more_expensive_sends_only_price_diff_and_is_replacement_false(self):
+        from app.services.order_service import _build_darb_shipment_payload
+        order = self._make_order("exchange", [
+            self._make_item("بدلة قديمة", "بيج", "سنة", 1, 150, "inbound_return"),
+            self._make_item("بدلة أغلى", "أسود", "سنتين", 1, 175, "outbound"),
+        ])
+        data = _build_darb_shipment_payload(order, self._make_shipment_req())
+        self.assertIs(data["isReplacement"], False)
+        self.assertEqual(len(data["products"]), 1)
+        self.assertEqual(data["products"][0]["amount"], 25.0)
+        self.assertIs(data["products"][0]["isChargeable"], True)
+        self.assertIn("راجع من الزبون: 1 قطعة", data["notes"])
+        self.assertIn("فرق السعر: +25 د.ل (يدفعه الزبون)", data["notes"])
+
+        sent = _build_payload_via_mock(data)
+        self.assertNotIn("isReplacement", sent)
+        self.assertEqual(sent["products"][0]["amount"], 25.0)
+        self.assertIs(sent["products"][0]["isChargeable"], True)
+
+    def test_mixed_excludes_inbound_and_calculates_exact_net_diff(self):
+        from app.services.order_service import _build_darb_shipment_payload
+        order = self._make_order("mixed", [
+            self._make_item("قطعة راجعة 1", "أحمر", "M", 2, 100, "inbound_return"),
+            self._make_item("بديل", "أزرق", "L", 1, 120, "outbound"),
+            self._make_item("إضافي", "أسود", "L", 1, 110, "outbound"),
+        ])
+        data = _build_darb_shipment_payload(order, self._make_shipment_req())
+        # outbound=230, inbound=200 -> diff=+30
+        self.assertIs(data["isReplacement"], False)
+        self.assertEqual(len(data["products"]), 2)
+        total_sent = sum(p["amount"] * p["quantity"] for p in data["products"])
+        self.assertAlmostEqual(total_sent, 30.0)
+        self.assertIn("راجع من الزبون: 2 قطعة", data["notes"])
+        self.assertIn("فرق السعر: +30 د.ل (يدفعه الزبون)", data["notes"])
+
+    def test_return_order_uses_official_request_return_endpoint(self):
+        from app.services.order_service import _dispatch_order_to_darb
+        order = self._make_order("return", [
+            self._make_item("فستان بنات", "حني", "سنة", 1, 165, "inbound_return"),
+        ])
+        parent_order = MagicMock()
+        parent_order.shipment_id = "parent_ship_id_123"
+        db = MagicMock()
+        db.get.return_value = parent_order
+
+        fake_parent_shipment = {
+            "_id": "parent_ship_id_123",
+            "status": "completed",
+            "isReturnCreated": False,
+            "products": [
+                {"_id": "darb_prod_1", "title": "فستان بنات (حني - سنة)", "quantity": 1},
+            ],
+        }
+
+        with patch("app.services.order_service.darb_assabil_service.get_shipment_by_id", return_value=fake_parent_shipment), \
+             patch("app.services.order_service.darb_assabil_service.request_return_shipment", return_value={"success": True, "tracking_number": "RET-1", "shipment_id": "ret_1"}) as mock_ret:
+            res = _dispatch_order_to_darb(db, order, self._make_shipment_req())
+            self.assertTrue(res["success"])
+            mock_ret.assert_called_once_with("parent_ship_id_123", [{"_id": "darb_prod_1", "quantity": 1}])
+
+    def test_return_order_rejected_if_parent_not_completed(self):
+        from app.services.order_service import _dispatch_order_to_darb
+        order = self._make_order("return", [
+            self._make_item("فستان بنات", "حني", "سنة", 1, 165, "inbound_return"),
+        ])
+        parent_order = MagicMock()
+        parent_order.shipment_id = "parent_ship_id_123"
+        db = MagicMock()
+        db.get.return_value = parent_order
+
+        with patch("app.services.order_service.darb_assabil_service.get_shipment_by_id", return_value={"_id": "parent_ship_id_123", "status": "pending", "products": []}):
+            res = _dispatch_order_to_darb(db, order, self._make_shipment_req())
+            self.assertFalse(res["success"])
+            self.assertIn("اكتمال الشحنة الأصلية", res["error"])
+
+    def test_invalid_area_wasat_almadina_rejected_for_tripoli(self):
+        from app.services.order_service import _dispatch_order_to_darb
+        order = self._make_order("normal", [
+            self._make_item("قميص", "أبيض", "L", 1, 100, "outbound"),
+        ])
+        db = MagicMock()
+        with patch("app.services.order_service.darb_assabil_service.get_area_rates", return_value={"طرابلس": {"الظهرة": 5, "بن عاشور": 5}}):
+            res = _dispatch_order_to_darb(db, order, self._make_shipment_req(area="وسط المدينة"))
+            self.assertFalse(res["success"])
+            self.assertIn("غير معتمدة", res["error"])
+
+    def test_failed_darb_shipment_does_not_mark_order_shipped(self):
+        from fastapi import HTTPException
+        from app.services.order_service import create_darb_shipment_for_order_logic
+        order = self._make_order("normal", [
+            self._make_item("قميص", "أبيض", "L", 1, 100, "outbound"),
+        ])
+        order.status = "prepared"
+        db = MagicMock()
+        db.get.return_value = order
+
+        with patch("app.services.order_service._dispatch_order_to_darb", return_value={"success": False, "error": "خطأ تجريبي"}), \
+             patch("app.services.order_service.create_order_action_log"):
+            with self.assertRaises(HTTPException) as ctx:
+                create_darb_shipment_for_order_logic(db, order.id, self._make_shipment_req(), user_id=1)
+            self.assertEqual(ctx.exception.status_code, 502)
+            self.assertEqual(order.status, "prepared")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

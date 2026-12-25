@@ -619,8 +619,60 @@ def assign_delivery_logic(db: Session, order_id: int, delivery_data: DeliveryAss
     return assign_internal_delivery_logic(db=db, order_id=order_id, delivery_data=delivery_data, user_id=user_id)
 
 
+def _format_money_short(value: float) -> str:
+    """تنسيق المبلغ بشكل مختصر بدون أصفار عشرية غير لازمة (مثلاً 25 أو 25.5)."""
+    v = round(float(value or 0), 2)
+    return str(int(v)) if v == int(v) else f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+def build_return_exchange_summary_note(
+    order_kind: str,
+    outbound_sum: float,
+    inbound_sum: float,
+    return_qty: int,
+) -> str:
+    """
+    ملاحظة مختصرة موحدة لطلبات الراجع والاستبدال والاستبدال+راجع توضح:
+    - عدد القطع التي يرجعها الزبون
+    - فرق السعر الذي حسبه النظام
+    """
+    kind = (order_kind or "normal").strip()
+    if kind not in ("return", "exchange", "mixed"):
+        return ""
+
+    qty = int(return_qty or 0)
+    qty_label = f"راجع من الزبون: {qty} قطعة"
+    if kind == "return":
+        return f"راجع | {qty_label} | قيمة الراجع: {_format_money_short(inbound_sum)} د.ل"
+
+    diff = round(float(outbound_sum or 0) - float(inbound_sum or 0), 2)
+    kind_label = "استبدال" if kind == "exchange" else "استبدال وراجع"
+    if diff > 0:
+        diff_label = f"فرق السعر: +{_format_money_short(diff)} د.ل (يدفعه الزبون)"
+    elif diff < 0:
+        diff_label = f"فرق السعر: {_format_money_short(diff)} د.ل (يُرد للزبون)"
+    else:
+        diff_label = "فرق السعر: 0 د.ل"
+    return f"{kind_label} | {qty_label} | {diff_label}"
+
+
+def _format_darb_item_title(item: OrderItem) -> str:
+    v = item.variant
+    color_name = v.color.color_name if v and v.color else ""
+    size_name = v.size.name if v and v.size else ""
+    return f"{item.product.name} ({color_name} - {size_name})".strip() if item.product else "منتج"
+
+
 def _build_darb_shipment_payload(order: Order, shipment_data: DarbShipmentCreateRequest) -> dict:
-    """بناء بيانات شحنة درب السبيل من الطلب (مشتركة بين الإرسال المباشر والتحويل من توصيل خاص)."""
+    """
+    بناء بيانات شحنة درب السبيل من الطلب (مشتركة بين الإرسال المباشر والتحويل من توصيل خاص):
+    - يرسل القطع الصادرة فقط (outbound) ويستبعد القطع الراجعة (inbound_return) حتى لا تُحجز أو تُسعَّر.
+    - في الاستبدال / الاستبدال+راجع:
+      * إذا كان فرق السعر <= 0: يرسل isReplacement=True وكل المنتجات بـ amount=0 و isChargeable=False.
+      * إذا كان فرق السعر > 0: يرسل isReplacement=False (لأن درب السبيل ترفض المنتجات القابلة للتحصيل مع isReplacement=True)
+        ويضبط القيمة المرسلة لتساوي صافي فرق السعر فقط بدل السعر الكامل للقطع.
+    - يضيف ملاحظة مختصرة توضح عدد القطع الراجعة وفرق السعر الذي حسبه النظام.
+    """
     phones = order.customer_phones
     if isinstance(phones, str):
         try:
@@ -629,24 +681,75 @@ def _build_darb_shipment_payload(order: Order, shipment_data: DarbShipmentCreate
             phones = [phones]
     phone_to_use = phones[0] if phones and len(phones) > 0 else ""
 
+    order_kind = (order.order_kind or "normal").strip()
+    active_items = [it for it in order.items if it.deleted_at is None]
+    outbound_items = [it for it in active_items if (it.item_direction or "outbound") != "inbound_return"]
+    inbound_items = [it for it in active_items if (it.item_direction or "outbound") == "inbound_return"]
+
+    outbound_sum = sum(float(it.price_at_order or 0) * int(it.quantity or 0) for it in outbound_items)
+    inbound_sum = sum(float(it.price_at_order or 0) * int(it.quantity or 0) for it in inbound_items)
+    return_qty = sum(int(it.quantity or 0) for it in inbound_items)
+    price_diff = round(outbound_sum - inbound_sum, 2)
+
+    is_replacement = False
     darb_products = []
-    for item in order.items:
-        if item.deleted_at is None:
-            v = item.variant
-            color_name = v.color.color_name if v and v.color else ""
-            size_name = v.size.name if v and v.size else ""
-            p_title = f"{item.product.name} ({color_name} - {size_name})".strip() if item.product else "منتج"
+
+    if order_kind in ("exchange", "mixed"):
+        if price_diff <= 0:
+            is_replacement = True
+            for item in outbound_items:
+                darb_products.append({
+                    "title": _format_darb_item_title(item),
+                    "quantity": int(item.quantity or 1),
+                    "amount": 0.0,
+                    "currency": "lyd",
+                    "isChargeable": False,
+                })
+        else:
+            # فرق السعر موجب: نضع فرق السعر فقط على منتج صادر واحد والباقي 0 غير قابل للتحصيل
+            # بحيث يساوي إجمالي فاتورة المنتجات في درب السبيل صافي الفرق بدقة
+            single_qty_idx = next(
+                (idx for idx, it in enumerate(outbound_items) if int(it.quantity or 1) == 1),
+                0,
+            )
+            for idx, item in enumerate(outbound_items):
+                qty = int(item.quantity or 1)
+                if idx == single_qty_idx:
+                    unit_amt = round(price_diff / qty, 2)
+                    chargeable = unit_amt > 0
+                else:
+                    unit_amt = 0.0
+                    chargeable = False
+                darb_products.append({
+                    "title": _format_darb_item_title(item),
+                    "quantity": qty,
+                    "amount": unit_amt,
+                    "currency": "lyd",
+                    "isChargeable": chargeable,
+                })
+    else:
+        for item in outbound_items:
+            amt = max(0.0, float(item.price_at_order or 0))
             darb_products.append({
-                "title": p_title,
-                "quantity": item.quantity,
-                "amount": float(item.price_at_order),
+                "title": _format_darb_item_title(item),
+                "quantity": int(item.quantity or 1),
+                "amount": amt,
                 "currency": "lyd",
-                "isChargeable": True,
+                "isChargeable": amt > 0,
             })
 
+    summary_note = build_return_exchange_summary_note(order_kind, outbound_sum, inbound_sum, return_qty)
     gender_text = f"نوع التوصيل: {shipment_data.delivery_gender}" if shipment_data.delivery_gender else ""
-    raw_notes = shipment_data.notes or order.notes or ""
-    combined_notes = f"{gender_text} | {raw_notes}".strip(" |") if gender_text else raw_notes
+    raw_notes = (shipment_data.notes or order.notes or "").strip()
+
+    note_parts = []
+    if gender_text:
+        note_parts.append(gender_text)
+    if summary_note and summary_note not in raw_notes:
+        note_parts.append(summary_note)
+    if raw_notes:
+        note_parts.append(raw_notes)
+    combined_notes = " | ".join(note_parts)
 
     return {
         "service": shipment_data.service,
@@ -657,11 +760,135 @@ def _build_darb_shipment_payload(order: Order, shipment_data: DarbShipmentCreate
         "address": shipment_data.address or order.address,
         "paymentBy": shipment_data.paymentBy or "receiver",
         "delivery_gender": shipment_data.delivery_gender or "رجالي",
+        "isReplacement": is_replacement,
         "products": darb_products,
         "notes": combined_notes,
         "order_id": order.id,
-        "total_amount": float(order.total_price)
+        "total_amount": 0.0 if is_replacement else max(0.0, price_diff if order_kind in ("exchange", "mixed") else float(order.total_price or 0)),
     }
+
+
+def _match_return_products_to_darb(
+    inbound_items: List[OrderItem],
+    darb_products: List[dict],
+) -> List[dict]:
+    """مطابقة القطع الراجعة في نظامنا مع معرفات المنتجات (_id) داخل شحنة درب السبيل الأصلية."""
+    if not inbound_items or not darb_products:
+        return []
+
+    matched = []
+    used_ids = set()
+
+    for item in inbound_items:
+        desired_title = _format_darb_item_title(item).strip().lower()
+        prod_name = (item.product.name or "").strip().lower() if item.product else ""
+        chosen = None
+
+        # 1. تطابق تام للعنوان
+        for dp in darb_products:
+            dp_id = str(dp.get("_id") or "")
+            if not dp_id or dp_id in used_ids:
+                continue
+            dp_title = str(dp.get("title") or "").strip().lower()
+            if dp_title == desired_title:
+                chosen = dp
+                break
+
+        # 2. تطابق جزئي باسم المنتج
+        if not chosen and prod_name:
+            for dp in darb_products:
+                dp_id = str(dp.get("_id") or "")
+                if not dp_id or dp_id in used_ids:
+                    continue
+                dp_title = str(dp.get("title") or "").strip().lower()
+                if prod_name in dp_title:
+                    chosen = dp
+                    break
+
+        # 3. فول-باك إذا كانت الشحنة الأصلية تحتوي على منتج واحد وطلب الراجع منتج واحد
+        if not chosen and len(darb_products) == 1 and len(inbound_items) == 1:
+            dp_id = str(darb_products[0].get("_id") or "")
+            if dp_id and dp_id not in used_ids:
+                chosen = darb_products[0]
+
+        if chosen:
+            dp_id = str(chosen.get("_id"))
+            used_ids.add(dp_id)
+            max_qty = int(chosen.get("quantity") or 1)
+            ret_qty = max(1, min(int(item.quantity or 1), max_qty))
+            matched.append({"_id": dp_id, "quantity": ret_qty})
+
+    return matched
+
+
+def _dispatch_order_to_darb(db: Session, order: Order, shipment_data: DarbShipmentCreateRequest) -> dict:
+    """
+    نقطة الإرسال الموحدة لدرب السبيل حسب نوع الطلب (order_kind):
+    - return: يستخدم المسار الرسمي POST /api/local/shipments/request/return/{parent_shipment_id}
+      بعد التحقق من اكتمال الشحنة الأصلية في درب السبيل ومطابقة المنتجات.
+    - normal / exchange / mixed: يتحقق من صحة المنطقة ويرسل عبر POST /api/local/shipments.
+    """
+    order_kind = (order.order_kind or "normal").strip()
+
+    if order_kind == "return":
+        if not order.parent_order_id:
+            return {
+                "success": False,
+                "error": "لا يمكن إرسال طلب الراجع لدرب السبيل لأنه غير مرتبط بطلب أصلي.",
+            }
+        parent_order = db.get(Order, order.parent_order_id)
+        if not parent_order or not parent_order.shipment_id:
+            return {
+                "success": False,
+                "error": "لا يمكن إرسال طلب الراجع لدرب السبيل لأن الطلب الأصلي غير مرتبط بشحنة في درب السبيل.",
+            }
+
+        parent_shipment = darb_assabil_service.get_shipment_by_id(parent_order.shipment_id)
+        if not parent_shipment:
+            return {
+                "success": False,
+                "error": "تعذر جلب تفاصيل الشحنة الأصلية من درب السبيل للتحقق من إمكانية الراجع.",
+            }
+
+        parent_status = str(parent_shipment.get("status") or "").lower()
+        if parent_status != "completed":
+            return {
+                "success": False,
+                "error": f"درب السبيل لا يسمح بإنشاء طلب راجع إلا بعد اكتمال الشحنة الأصلية (الحالة الحالية: {parent_status or 'غير معروفة'}).",
+            }
+        if parent_shipment.get("isReturnCreated"):
+            return {
+                "success": False,
+                "error": "تم إنشاء طلب راجع مسبقاً لهذه الشحنة في درب السبيل.",
+            }
+
+        inbound_items = [
+            it for it in order.items
+            if it.deleted_at is None and (it.item_direction or "outbound") == "inbound_return"
+        ]
+        darb_products = parent_shipment.get("products") or []
+        matched = _match_return_products_to_darb(inbound_items, darb_products)
+        if not matched:
+            return {
+                "success": False,
+                "error": "تعذر مطابقة القطع الراجعة مع منتجات الشحنة الأصلية في درب السبيل.",
+            }
+
+        return darb_assabil_service.request_return_shipment(parent_order.shipment_id, matched)
+
+    # التحقق من أن المنطقة المختارة صالحة وليست "وسط المدينة" غير المعتمدة لدى درب السبيل
+    raw_city = (shipment_data.city or "").strip()
+    raw_area = (shipment_data.area or "").strip()
+    ship_city, ship_area = darb_assabil_service.resolve_shipping_destination(raw_city, raw_area)
+    if not ship_area or ship_area == "وسط المدينة":
+        known_city_areas = (darb_assabil_service.get_area_rates().get(ship_city) or {})
+        if not ship_area or (known_city_areas and ship_area not in known_city_areas):
+            return {
+                "success": False,
+                "error": f"يرجى اختيار منطقة صحيحة لمدينة '{ship_city}' من قائمة مناطق درب السبيل (المنطقة '{ship_area or 'فارغة'}' غير معتمدة).",
+            }
+
+    return darb_assabil_service.create_local_shipment(_build_darb_shipment_payload(order, shipment_data))
 
 
 def switch_private_delivery_to_darb_logic(db: Session, order_id: int, shipment_data: DarbShipmentCreateRequest, user_id: int):
@@ -676,7 +903,7 @@ def switch_private_delivery_to_darb_logic(db: Session, order_id: int, shipment_d
         raise HTTPException(status_code=404, detail="الطلب غير موجود")
     ensure_private_delivery_not_picked_up(order)
 
-    shipment_res = darb_assabil_service.create_local_shipment(_build_darb_shipment_payload(order, shipment_data))
+    shipment_res = _dispatch_order_to_darb(db, order, shipment_data)
     if not shipment_res.get("success"):
         db.rollback()
         err = shipment_res.get("error") or "فشل في إرسال الشحنة لشركة درب السبيل"
@@ -738,7 +965,7 @@ def create_darb_shipment_for_order_logic(db: Session, order_id: int, shipment_da
     if not order:
         raise HTTPException(status_code=404, detail="الطلب غير موجود")
 
-    shipment_res = darb_assabil_service.create_local_shipment(_build_darb_shipment_payload(order, shipment_data))
+    shipment_res = _dispatch_order_to_darb(db, order, shipment_data)
     if shipment_res.get("success"):
         order.shipping_provider = "darb_assabil"
         order.tracking_number = shipment_res.get("tracking_number")
@@ -771,30 +998,23 @@ def create_darb_shipment_for_order_logic(db: Session, order_id: int, shipment_da
         }
     else:
         err = shipment_res.get("error") or "فشل في إرسال الشحنة لشركة درب السبيل"
-        order.shipping_provider = "darb_assabil"
-        order.delivery_info = f"درب السبيل ({shipment_data.city} - {shipment_data.area})"
-        order.status = "shipped"
         create_order_action_log(
             db=db,
             order_id=order.id,
             user_id=user_id,
-            action_type="darb_assabil_assigned",
+            action_type="darb_assabil_failed",
             details={
-                "warning": err,
+                "error": err,
                 "city": shipment_data.city,
-                "area": shipment_data.area
+                "area": shipment_data.area,
+                "order_kind": order.order_kind or "normal",
             }
         )
         db.commit()
-        db.refresh(order)
-        return {
-            "status": "warning",
-            "message": f"تم إسناد الطلب لشركة درب السبيل وتغيير الحالة إلى 'تم اسناده للتوصيل' ({err})",
-            "tracking_number": None,
-            "shipment_id": None,
-            "order_id": order.id,
-            "warning": err
-        }
+        raise HTTPException(
+            status_code=502,
+            detail=f"لم يتم إرسال الشحنة لدرب السبيل (بقيت حالة الطلب كما هي): {err}",
+        )
 
 
 def delete_order_logic(db: Session, order_id: int, user_id: int):
