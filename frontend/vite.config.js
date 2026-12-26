@@ -118,6 +118,7 @@ export default defineConfig({
       '/analytics': 'http://localhost:8000',
       '/notifications': 'http://localhost:8000',
       '/feedback': 'http://localhost:8000',
+      '/api': 'http://localhost:8000',
       '/saas': 'http://localhost:8000',
       '/static': 'http://localhost:8000',
     }

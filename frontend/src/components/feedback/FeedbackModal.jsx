@@ -49,6 +49,7 @@ const FeedbackModal = ({ isOpen, onClose, onSubmitted, storeName }) => {
   // Submission states
   const [submitting, setSubmitting] = useState(false);
   const [submittedSuccess, setSubmittedSuccess] = useState(false);
+  const [submitError, setSubmitError] = useState('');
 
   const mediaRecorderRef = useRef(null);
   const streamRef = useRef(null);
@@ -190,6 +191,7 @@ const FeedbackModal = ({ isOpen, onClose, onSubmitted, storeName }) => {
       return;
     }
 
+    setSubmitError('');
     setSubmitting(true);
     try {
       const saved = await submitFeedbackApi({
@@ -209,13 +211,33 @@ const FeedbackModal = ({ isOpen, onClose, onSubmitted, storeName }) => {
         setRating(0);
         setComment('');
         setAllowMarketing(false);
+        setSubmitError('');
         clearAudio();
         setActiveTab('text');
         onClose(true);
       }, 1400);
     } catch (err) {
       console.error('Submit feedback error:', err);
-      toast.error(err?.response?.data?.detail || 'تعذر إرسال التقييم، حاول مرة أخرى');
+      const status = err?.response?.status;
+      const serverDetail = err?.response?.data?.detail;
+      let msg = 'تعذر إرسال التقييم، حاول مرة أخرى.';
+      if (!err?.response) {
+        msg = 'لا يوجد اتصال بالإنترنت أو تعذر الوصول للسيرفر. تحقق من الشبكة وحاول مجدداً.';
+      } else if (typeof serverDetail === 'string' && serverDetail.trim()) {
+        msg = serverDetail;
+      } else if (status === 401) {
+        msg = 'انتهت جلسة الدخول، يرجى إعادة تسجيل الدخول ثم إرسال التقييم.';
+      } else if (status === 413) {
+        msg = 'حجم التسجيل الصوتي كبير جداً، جرّب تسجيل صوت أقصر.';
+      } else if (status === 422) {
+        msg = 'بيانات التقييم غير مكتملة، تأكد من اختيار النجوم أولاً.';
+      } else if (status === 405 || status === 404) {
+        msg = 'مسار الإرسال غير متاح مؤقتاً، يرجى تحديث الصفحة والمحاولة مجدداً.';
+      } else if (status >= 500) {
+        msg = `حدث خطأ داخلي في الخادم (${status})، يرجى المحاولة بعد قليل.`;
+      }
+      setSubmitError(msg);
+      toast.error(msg);
     } finally {
       setSubmitting(false);
     }
@@ -433,6 +455,13 @@ const FeedbackModal = ({ isOpen, onClose, onSubmitted, storeName }) => {
                 </p>
               </div>
             </label>
+
+            {/* رسالة الخطأ الواضحة إن وجدت */}
+            {submitError && (
+              <div className="mt-3 rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-bold text-red-700 text-right leading-relaxed">
+                {submitError}
+              </div>
+            )}
 
             {/* زر الإرسال */}
             <button

@@ -27,7 +27,7 @@ const getOwnerAuthHeaders = (extra = {}) => ({
 // --- مسارات الموظفين والمسؤولين ---
 
 export const getMyFeedbackStatusApi = async () => {
-  const response = await axios.get(`${API_URL}/feedback/my-status`, getStaffAuthHeaders());
+  const response = await axios.get(`${API_URL}/api/feedback/my-status`, getStaffAuthHeaders());
   return response.data;
 };
 
@@ -56,7 +56,7 @@ export const submitFeedbackApi = async ({
     }
   }
 
-  const response = await axios.post(`${API_URL}/feedback/submit`, formData, {
+  const response = await axios.post(`${API_URL}/api/feedback/submit`, formData, {
     ...getStaffAuthHeaders({ 'Content-Type': 'multipart/form-data' }),
   });
   return response.data;
@@ -65,14 +65,14 @@ export const submitFeedbackApi = async ({
 // --- مسارات لوحة تحكم صاحب منظومة متجري الخاصة ---
 
 export const ownerFeedbackLoginApi = async (ownerKey) => {
-  const response = await axios.post(`${API_URL}/feedback/owner/login`, {
+  const response = await axios.post(`${API_URL}/api/feedback/owner/login`, {
     owner_key: ownerKey,
   });
   return response.data;
 };
 
 export const getOwnerFeedbacksApi = async (params = {}) => {
-  const response = await axios.get(`${API_URL}/feedback/owner/list`, {
+  const response = await axios.get(`${API_URL}/api/feedback/owner/list`, {
     params,
     ...getOwnerAuthHeaders(),
   });
@@ -81,7 +81,7 @@ export const getOwnerFeedbacksApi = async (params = {}) => {
 
 export const deleteOwnerFeedbackApi = async (feedbackId) => {
   const response = await axios.delete(
-    `${API_URL}/feedback/owner/${feedbackId}`,
+    `${API_URL}/api/feedback/owner/${feedbackId}`,
     getOwnerAuthHeaders()
   );
   return response.data;
@@ -89,7 +89,7 @@ export const deleteOwnerFeedbackApi = async (feedbackId) => {
 
 export const getOwnerPushVapidKeyApi = async () => {
   const response = await axios.get(
-    `${API_URL}/feedback/owner/push/vapid-public-key`,
+    `${API_URL}/api/feedback/owner/push/vapid-public-key`,
     getOwnerAuthHeaders()
   );
   return response.data;
@@ -97,7 +97,7 @@ export const getOwnerPushVapidKeyApi = async () => {
 
 export const subscribeOwnerPushApi = async ({ endpoint, p256dh, auth }) => {
   const response = await axios.post(
-    `${API_URL}/feedback/owner/push/subscribe`,
+    `${API_URL}/api/feedback/owner/push/subscribe`,
     { endpoint, p256dh, auth },
     getOwnerAuthHeaders()
   );
