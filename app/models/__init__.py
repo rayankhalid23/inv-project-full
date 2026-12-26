@@ -13,6 +13,7 @@ from app.models.storefront import (
     StoreNotification,
     StoreNotificationRead,
 )
+from app.models.feedback import SystemFeedback, OwnerFeedbackPushSubscription
 
 __all__ = [
     "Base", "Role", "User", "Catalog", "Product",
@@ -20,5 +21,5 @@ __all__ = [
     "Order", "OrderItem", "OrderAction", "OrderPayment", "SystemAuditLog",
     "StoreProfile", "StorefrontConfig", "StorefrontMedia",
     "StorefrontPwaHandoff", "PushSubscription", "StorefrontCustomerPushSubscription",
-    "StoreNotification", "StoreNotificationRead",
+    "StoreNotification", "StoreNotificationRead", "SystemFeedback", "OwnerFeedbackPushSubscription",
 ]

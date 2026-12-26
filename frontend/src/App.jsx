@@ -46,6 +46,7 @@ const Reports = lazyWithRetry(() => import('./pages/Reports/Reports').then(m => 
 const DeliveryOrdersPage = lazyWithRetry(() => import('./pages/DeliveryOrdersPage'));
 const OnlineStorePage = lazyWithRetry(() => import('./pages/OnlineStorePage'));
 const StorefrontPage = lazyWithRetry(() => import('./pages/StorefrontPage'));
+const FeedbackDashboard = lazyWithRetry(() => import('./pages/FeedbackDashboard'));
 
 /** شاشة تحميل بسيطة أثناء جلب جزء الصفحة المطلوب */
 const RouteFallback = () => (
@@ -122,8 +123,9 @@ function App() {
       <Router>
         <Suspense fallback={<RouteFallback />}>
           <Routes>
-            {/* 1. صفحة الدخول والمتجر الإلكتروني العام (خارج الهيكل الإداري) */}
+            {/* 1. صفحة الدخول والمتجر الإلكتروني العام ولوحة المالك الخاصة (خارج الهيكل الإداري للمتجر) */}
             <Route path="/login" element={<EmployeeLogin />} />
+            <Route path="/owner/feedback" element={<FeedbackDashboard />} />
             <Route path="/shop" element={<StorefrontPage mode="shop" />} />
             <Route path="/shop/:storeSlug" element={<StorefrontPage mode="shop" />} />
             <Route

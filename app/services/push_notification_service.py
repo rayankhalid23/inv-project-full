@@ -242,3 +242,59 @@ def notify_customer_order_status(order_id: int, new_status: str) -> None:
         logger.debug(f"notify_customer_order_status failed: {exc}")
     finally:
         db.close()
+
+
+def notify_owner_new_feedback(
+    feedback_id: int,
+    user_name: str,
+    store_name: str,
+    rating: int,
+    rating_label: str = "",
+    has_audio: bool = False,
+    comment: Optional[str] = None,
+) -> None:
+    """إرسال إشعار Web Push لشاشة القفل لصاحب منظومة متجري فقط فور إضافة أي تقييم جديد."""
+    from app.models.feedback import OwnerFeedbackPushSubscription
+
+    db = SessionLocal()
+    try:
+        subs = (
+            db.query(OwnerFeedbackPushSubscription)
+            .filter(OwnerFeedbackPushSubscription.is_active.is_(True))
+            .all()
+        )
+        if not subs:
+            return
+
+        stars_str = "★" * max(1, min(5, int(rating)))
+        if comment and comment.strip():
+            snippet = comment.strip()
+            if len(snippet) > 80:
+                snippet = snippet[:77] + "..."
+            body_text = f"{user_name}: «{snippet}»"
+            if has_audio:
+                body_text += " + تسجيل صوتي 🎙️"
+        elif has_audio:
+            body_text = f"{user_name} أرسل تقييماً صوتياً 🎙️ ({rating_label or stars_str})"
+        else:
+            body_text = f"{user_name} قيّم المنظومة بـ {rating}/5 ({rating_label or stars_str})"
+
+        payload = {
+            "title": f"⭐ تقييم جديد ({rating}/5) — {store_name}",
+            "body": body_text,
+            "url": "/owner/feedback",
+            "feedback_id": feedback_id,
+            "tag": f"matjari-owner-feedback-{feedback_id}",
+        }
+        now = datetime.utcnow()
+        for sub in subs:
+            ok, status_code = send_single_push(sub.endpoint, sub.p256dh, sub.auth, payload)
+            if ok:
+                sub.last_notified_at = now
+            elif status_code in (404, 410):
+                sub.is_active = False
+        db.commit()
+    except Exception as exc:
+        logger.warning(f"notify_owner_new_feedback failed: {exc}")
+    finally:
+        db.close()

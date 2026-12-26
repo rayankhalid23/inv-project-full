@@ -15,6 +15,7 @@ from .Reporting import router as analytics_router
 from .live_router import router as live_router
 from .storefront_router import router as storefront_router
 from .notifications import router as notifications_router
+from .feedback import router as feedback_router
 
 # المجمع الرئيسي
 api_router = APIRouter()
@@ -39,3 +40,4 @@ api_router.include_router(orders_router, prefix="/orders", tags=["Orders"], depe
 api_router.include_router(analytics_router, prefix="/analytics", tags=["Analytics & Reports"], dependencies=staff_dependencies)
 api_router.include_router(storefront_router, prefix="/saas", tags=["Online Storefront"])
 api_router.include_router(notifications_router, prefix="/notifications", tags=["Notifications"], dependencies=protected_dependencies)
+api_router.include_router(feedback_router, prefix="/feedback", tags=["System Feedback"])

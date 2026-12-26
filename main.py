@@ -107,29 +107,41 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 # لذا نسمح بتخزينها طويلاً في المتصفح: تحميل أسرع وعمل كامل بدون إنترنت
 # بدل طلب تحقّق عبر الشبكة مع كل صورة منتج أو رمز QR.
 _DB_FALLBACK_MEDIA_RE = re.compile(
-    r"^uploads/(logos|storefront)/([A-Za-z0-9._-]+)$"
+    r"^uploads/(logos|storefront|feedback_audio)/([A-Za-z0-9._-]+)$"
 )
 
 
 def _load_storefront_media_from_db(category: str, filename: str):
-    """استرجاع صورة المتجر من قاعدة البيانات عند فقدانها من القرص المحلي."""
+    """استرجاع ملف الوسائط (صور المتجر أو صوتيات التقييمات) من قاعدة البيانات عند فقدانه من القرص المحلي."""
     from app.core.database import SessionLocal
     from app.models.storefront import StorefrontMedia
+    from app.models.feedback import SystemFeedback
 
     db = SessionLocal()
     try:
-        row = (
-            db.query(StorefrontMedia)
-            .filter(
-                StorefrontMedia.category == category,
-                StorefrontMedia.filename == filename,
+        if category == "feedback_audio":
+            row = (
+                db.query(SystemFeedback)
+                .filter(SystemFeedback.audio_filename == filename)
+                .first()
             )
-            .first()
-        )
-        if not row or not row.data:
-            return None
-        raw_bytes = bytes(row.data)
-        content_type = row.content_type or "image/webp"
+            if not row or not row.audio_data:
+                return None
+            raw_bytes = bytes(row.audio_data)
+            content_type = row.audio_mime_type or "audio/webm"
+        else:
+            row = (
+                db.query(StorefrontMedia)
+                .filter(
+                    StorefrontMedia.category == category,
+                    StorefrontMedia.filename == filename,
+                )
+                .first()
+            )
+            if not row or not row.data:
+                return None
+            raw_bytes = bytes(row.data)
+            content_type = row.content_type or "image/webp"
     finally:
         db.close()
 

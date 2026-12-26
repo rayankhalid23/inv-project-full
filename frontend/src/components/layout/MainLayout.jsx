@@ -1,9 +1,9 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { Link, useLocation, useNavigate, Outlet } from "react-router-dom";
 import { 
   LayoutDashboard, Package, Users, ShoppingBag, 
   BarChart2, Settings, LogOut, Menu, X, Plus, History,
-  ScanLine, Download, Truck, Store, Copy, Check
+  ScanLine, Download, Truck, Store, Copy, Check, Star
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { cn } from "../../lib/utils";
@@ -14,6 +14,8 @@ import OfflineBanner from "../pwa/OfflineBanner";
 import PWAInstallModal from "../pwa/PWAInstallModal";
 import NotificationBell from "../notifications/NotificationBell";
 import MatjariOrderNotificationListener from "../notifications/MatjariOrderNotificationListener";
+import FeedbackModal from "../feedback/FeedbackModal";
+import { getMyFeedbackStatusApi } from "../../api/feedbackApi";
 
 
 const sidebarItems = [
@@ -44,6 +46,38 @@ const MainLayout = ({ children }) => {
     const firstLetter = displayName.charAt(0).toUpperCase();
     const [isScanSheetOpen, setIsScanSheetOpen] = useState(false);
     const [copiedStoreLink, setCopiedStoreLink] = useState(false);
+
+    // حالة نافذة تقييم المنظومة (تفتح تلقائياً عند فتح التطبيق لمن لم يعبّئها بعد)
+    const [isFeedbackModalOpen, setIsFeedbackModalOpen] = useState(false);
+    const [hasSubmittedFeedback, setHasSubmittedFeedback] = useState(true);
+    const [feedbackStoreName, setFeedbackStoreName] = useState("");
+
+    useEffect(() => {
+      if (!user?.id) return;
+      let cancelled = false;
+      let popupTimer = null;
+
+      getMyFeedbackStatusApi()
+        .then((data) => {
+          if (cancelled) return;
+          const submitted = Boolean(data?.has_submitted);
+          setHasSubmittedFeedback(submitted);
+          setFeedbackStoreName(data?.store_name || "");
+          if (!submitted) {
+            popupTimer = setTimeout(() => {
+              if (!cancelled) setIsFeedbackModalOpen(true);
+            }, 500);
+          }
+        })
+        .catch(() => {
+          // في حال الأوفلاين لا نزعج المستخدم بخطأ
+        });
+
+      return () => {
+        cancelled = true;
+        if (popupTimer) clearTimeout(popupTimer);
+      };
+    }, [user?.id]);
 
     const storefrontUrl = `${typeof window !== "undefined" && window.location?.origin ? window.location.origin : ""}/shop/bellagio`;
 
@@ -159,6 +193,21 @@ const MainLayout = ({ children }) => {
             {filteredSidebarItems.map((item) => (
               <NavItem key={item.path} item={item} />
             ))}
+
+            {/* زر شاركنا رأيك في الشريط الجانبي لكل الموظفين والمسؤولين */}
+            <button
+              type="button"
+              onClick={() => setIsFeedbackModalOpen(true)}
+              className="w-full flex items-center justify-between gap-2 px-4 py-3 rounded-2xl text-sm font-bold text-slate-500 hover:bg-amber-50/80 hover:text-[#800000] transition-all duration-200"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <Star className="w-5 h-5 shrink-0 text-amber-500" />
+                <span className="truncate">شاركنا رأيك</span>
+              </div>
+              {!hasSubmittedFeedback && (
+                <span className="w-2 h-2 rounded-full bg-[#800000] shrink-0 animate-pulse" />
+              )}
+            </button>
           </nav>
 
           {/* ━━━ القسم السفلي ━━━ */}
@@ -294,6 +343,24 @@ const MainLayout = ({ children }) => {
               {filteredSidebarItems.map((item) => (
                 <NavItem key={item.path} item={item} isMobile />
               ))}
+
+              {/* زر شاركنا رأيك في قائمة الموبايل */}
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setIsFeedbackModalOpen(true);
+                }}
+                className="w-full flex items-center justify-between gap-2 px-4 py-3 rounded-2xl text-sm font-bold text-slate-500 hover:bg-amber-50/80 hover:text-[#800000] transition-all duration-200"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <Star className="w-5 h-5 shrink-0 text-amber-500" />
+                  <span className="truncate">شاركنا رأيك</span>
+                </div>
+                {!hasSubmittedFeedback && (
+                  <span className="w-2 h-2 rounded-full bg-[#800000] shrink-0 animate-pulse" />
+                )}
+              </button>
             </nav>
 
             {/* زر المسح والتثبيت في الـ Mobile Menu */}
@@ -338,6 +405,15 @@ const MainLayout = ({ children }) => {
 
       <QuickScanPage isOpen={isScanSheetOpen} onClose={() => setIsScanSheetOpen(false)} />
       <PWAInstallModal />
+      <FeedbackModal
+        isOpen={isFeedbackModalOpen}
+        storeName={feedbackStoreName}
+        onClose={(submitted) => {
+          setIsFeedbackModalOpen(false);
+          if (submitted) setHasSubmittedFeedback(true);
+        }}
+        onSubmitted={() => setHasSubmittedFeedback(true)}
+      />
       
     </div>
   );

@@ -116,6 +116,9 @@ export default defineConfig({
       '/inventory': 'http://localhost:8000',
       '/orders': 'http://localhost:8000',
       '/analytics': 'http://localhost:8000',
+      '/notifications': 'http://localhost:8000',
+      '/feedback': 'http://localhost:8000',
+      '/saas': 'http://localhost:8000',
       '/static': 'http://localhost:8000',
     }
   }

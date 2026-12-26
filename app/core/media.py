@@ -36,6 +36,7 @@ MEDIA_CATEGORIES = {
     "qr": "qrcodes",
     "logo": "logos",
     "storefront": "storefront",
+    "feedback_audio": "feedback_audio",
 }
 
 
