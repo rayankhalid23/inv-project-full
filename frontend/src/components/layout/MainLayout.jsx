@@ -194,18 +194,22 @@ const MainLayout = ({ children }) => {
               <NavItem key={item.path} item={item} />
             ))}
 
-            {/* زر شاركنا رأيك في الشريط الجانبي لكل الموظفين والمسؤولين */}
+            {/* زر شاركنا رأيك في الشريط الجانبي لكل الموظفين والمسؤولين (متاح دائماً حتى بعد التقييم) */}
             <button
               type="button"
               onClick={() => setIsFeedbackModalOpen(true)}
-              className="w-full flex items-center justify-between gap-2 px-4 py-3 rounded-2xl text-sm font-bold text-slate-500 hover:bg-amber-50/80 hover:text-[#800000] transition-all duration-200"
+              className="w-full flex items-center justify-between gap-2 px-4 py-3 rounded-2xl text-sm font-bold text-slate-600 bg-amber-50/60 hover:bg-amber-100/80 hover:text-[#800000] border border-amber-200/60 transition-all duration-200 mt-2"
             >
               <div className="flex items-center gap-3 min-w-0">
-                <Star className="w-5 h-5 shrink-0 text-amber-500" />
+                <Star className="w-5 h-5 shrink-0 text-amber-500 fill-amber-400" />
                 <span className="truncate">شاركنا رأيك</span>
               </div>
-              {!hasSubmittedFeedback && (
-                <span className="w-2 h-2 rounded-full bg-[#800000] shrink-0 animate-pulse" />
+              {!hasSubmittedFeedback ? (
+                <span className="w-2.5 h-2.5 rounded-full bg-[#800000] shrink-0 animate-pulse" />
+              ) : (
+                <span className="text-[10px] font-bold text-amber-700 bg-white/80 px-2 py-0.5 rounded-full shrink-0">
+                  تقييم جديد
+                </span>
               )}
             </button>
           </nav>
@@ -344,21 +348,25 @@ const MainLayout = ({ children }) => {
                 <NavItem key={item.path} item={item} isMobile />
               ))}
 
-              {/* زر شاركنا رأيك في قائمة الموبايل */}
+              {/* زر شاركنا رأيك في قائمة الموبايل (متاح دائماً للجميع حتى بعد التقييم) */}
               <button
                 type="button"
                 onClick={() => {
                   setMobileMenuOpen(false);
                   setIsFeedbackModalOpen(true);
                 }}
-                className="w-full flex items-center justify-between gap-2 px-4 py-3 rounded-2xl text-sm font-bold text-slate-500 hover:bg-amber-50/80 hover:text-[#800000] transition-all duration-200"
+                className="w-full flex items-center justify-between gap-2 px-4 py-3 rounded-2xl text-sm font-bold text-slate-600 bg-amber-50/60 hover:bg-amber-100/80 hover:text-[#800000] border border-amber-200/60 transition-all duration-200 mt-1"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <Star className="w-5 h-5 shrink-0 text-amber-500" />
+                  <Star className="w-5 h-5 shrink-0 text-amber-500 fill-amber-400" />
                   <span className="truncate">شاركنا رأيك</span>
                 </div>
-                {!hasSubmittedFeedback && (
-                  <span className="w-2 h-2 rounded-full bg-[#800000] shrink-0 animate-pulse" />
+                {!hasSubmittedFeedback ? (
+                  <span className="w-2.5 h-2.5 rounded-full bg-[#800000] shrink-0 animate-pulse" />
+                ) : (
+                  <span className="text-[10px] font-bold text-amber-700 bg-white/80 px-2 py-0.5 rounded-full shrink-0">
+                    تقييم جديد
+                  </span>
                 )}
               </button>
             </nav>

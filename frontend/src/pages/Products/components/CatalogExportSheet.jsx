@@ -1,9 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link2, Download, X, Loader2, Check, ChevronLeft, AlertCircle, Copy, Share2 } from 'lucide-react';
 import { catalogApi } from '../../../api/catalogApi';
 import { describeApiError } from '../../../utils/netErrors';
 
+/**
+ * نسخ نص للحافظة بطريقة متوافقة مع iOS Safari (PWA) وأندرويد والكمبيوتر.
+ */
 async function copyText(text) {
+  if (!text) return false;
   if (navigator?.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text);
@@ -15,16 +19,36 @@ async function copyText(text) {
   try {
     const ta = document.createElement('textarea');
     ta.value = text;
-    ta.setAttribute('readonly', '');
+    ta.setAttribute('aria-hidden', 'true');
     ta.style.position = 'fixed';
     ta.style.top = '0';
     ta.style.left = '0';
-    ta.style.opacity = '0';
+    ta.style.width = '1px';
+    ta.style.height = '1px';
+    ta.style.padding = '0';
+    ta.style.border = 'none';
+    ta.style.outline = 'none';
+    ta.style.boxShadow = 'none';
+    ta.style.background = 'transparent';
+    ta.style.fontSize = '16px'; // يمنع تكبير الشاشة تلقائياً على iOS
+    ta.contentEditable = 'true';
+    ta.readOnly = false;
     document.body.appendChild(ta);
+
     ta.focus();
-    ta.select();
+    const range = document.createRange();
+    range.selectNodeContents(ta);
+    const selection = window.getSelection();
+    if (selection) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
     ta.setSelectionRange(0, text.length);
+
     const ok = document.execCommand('copy');
+    if (selection) {
+      selection.removeAllRanges();
+    }
     document.body.removeChild(ta);
     return Boolean(ok);
   } catch {
@@ -38,10 +62,12 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
   const [errorMsg, setErrorMsg] = useState('');
   const [copiedUrl, setCopiedUrl] = useState('');
   const [copiedOk, setCopiedOk] = useState(false);
+  const requestSeqRef = useRef(0);
 
   // تصفير أي رابط سابق أو خطأ فور فتح النافذة أو تغيّر الفلاتر
   useEffect(() => {
     if (isOpen) {
+      requestSeqRef.current += 1;
       setErrorMsg('');
       setCopiedUrl('');
       setCopiedOk(false);
@@ -61,25 +87,66 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
 
   const handleCopyPdfLink = async () => {
     if (busyAction) return;
+    const mySeq = ++requestSeqRef.current;
     setBusyAction('link');
     setErrorMsg('');
     setCopiedUrl('');
     setCopiedOk(false);
+
+    // نبدأ طلب توليد الرابط كـ Promise لنمرّره مباشرة لـ ClipboardItem داخل نقرة المستخدم
+    // حتى لا تنتهي صلاحية النقرة (User Gesture) على iOS Safari أثناء انتظار الخادم.
+    const urlPromise = catalogApi
+      .exportProductsPdfLink({ ...filters, compact })
+      .then((res) => {
+        const raw = res?.url || '';
+        return raw.startsWith('http') ? raw : `${window.location.origin}${raw}`;
+      });
+
+    // 1) محاولة النسخ المتزامن عبر ClipboardItem + Promise (مدعوم في iOS Safari 13.1+ وChrome/Edge)
+    let clipboardPromise = null;
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator?.clipboard?.write &&
+      typeof ClipboardItem !== 'undefined'
+    ) {
+      try {
+        const item = new ClipboardItem({
+          'text/plain': urlPromise.then((u) => new Blob([u], { type: 'text/plain' })),
+        });
+        clipboardPromise = navigator.clipboard
+          .write([item])
+          .then(() => true)
+          .catch(() => false);
+      } catch {
+        clipboardPromise = null;
+      }
+    }
+
     try {
-      const res = await catalogApi.exportProductsPdfLink({ ...filters, compact });
-      const fullUrl = res?.url?.startsWith('http')
-        ? res.url
-        : `${window.location.origin}${res?.url || ''}`;
+      const fullUrl = await urlPromise;
+      if (mySeq !== requestSeqRef.current) return;
       setCopiedUrl(fullUrl);
-      const ok = await copyText(fullUrl);
+
+      let ok = false;
+      if (clipboardPromise) {
+        ok = await clipboardPromise;
+      }
+      if (!ok) {
+        ok = await copyText(fullUrl);
+      }
+
+      if (mySeq !== requestSeqRef.current) return;
       setCopiedOk(ok);
       if (ok) {
-        onSuccess?.('تم نسخ رابط الكتالوج');
+        onSuccess?.('تم نسخ رابط الكتالوج الجديد');
       }
     } catch (err) {
+      if (mySeq !== requestSeqRef.current) return;
       setErrorMsg(describeApiError(err, 'تعذر إنشاء رابط PDF'));
     } finally {
-      setBusyAction(null);
+      if (mySeq === requestSeqRef.current) {
+        setBusyAction(null);
+      }
     }
   };
 
@@ -88,9 +155,10 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
     const ok = await copyText(copiedUrl);
     setCopiedOk(ok);
     if (ok) {
-      onSuccess?.('تم نسخ رابط الكتالوج');
+      setErrorMsg('');
+      onSuccess?.('تم نسخ رابط الكتالوج الجديد');
     } else {
-      setErrorMsg('تعذر النسخ التلقائي — انسخ الرابط يدوياً');
+      setErrorMsg('تعذر النسخ التلقائي — اضغط مطوّلاً على الرابط أعلاه وانسخه');
     }
   };
 
@@ -178,19 +246,33 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
           </div>
         )}
 
-        {/* شريط الرابط الجاهز مع زر نسخ فوري (يعمل 100% على هواتف آيفون وأندرويد) */}
+        {/* شريط الرابط الجاهز مع تمييز واضح بين النسخ الناجح وضرورة الضغط على زر نسخ */}
         {copiedUrl && (
-          <div className="mx-4 mt-3 p-3 rounded-xl bg-emerald-50 border border-emerald-100 space-y-2">
-            <div className="flex items-center justify-between gap-2 text-xs font-bold text-emerald-800">
+          <div
+            className={`mx-4 mt-3 p-3 rounded-xl border space-y-2 ${
+              copiedOk
+                ? 'bg-emerald-50 border-emerald-200'
+                : 'bg-amber-50 border-amber-300'
+            }`}
+          >
+            <div
+              className={`flex items-center justify-between gap-2 text-xs font-bold ${
+                copiedOk ? 'text-emerald-800' : 'text-amber-900'
+              }`}
+            >
               <span className="flex items-center gap-1.5">
-                {copiedOk ? <Check size={14} /> : <Link2 size={14} />}
-                {copiedOk ? 'تم نسخ الرابط' : 'الرابط جاهز — اضغط نسخ'}
+                {copiedOk ? <Check size={14} /> : <AlertCircle size={14} />}
+                {copiedOk
+                  ? 'تم نسخ الرابط الجديد بنجاح'
+                  : 'الرابط الجديد جاهز — اضغط زر (نسخ) الآن'}
               </span>
               <a
                 href={copiedUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="underline font-black text-emerald-900"
+                className={`underline font-black ${
+                  copiedOk ? 'text-emerald-900' : 'text-amber-950'
+                }`}
               >
                 فتح
               </a>
@@ -202,7 +284,9 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
                 dir="ltr"
                 value={copiedUrl}
                 onFocus={(e) => e.target.select()}
-                className="flex-1 min-w-0 px-2.5 py-1.5 text-[11px] font-mono bg-white border border-emerald-200 rounded-lg text-slate-700 outline-none"
+                className={`flex-1 min-w-0 px-2.5 py-1.5 text-[11px] font-mono bg-white border rounded-lg text-slate-700 outline-none ${
+                  copiedOk ? 'border-emerald-200' : 'border-amber-300'
+                }`}
               />
               <button
                 type="button"
@@ -217,7 +301,7 @@ export default function CatalogExportSheet({ isOpen, onClose, filters = {}, onSu
                   type="button"
                   onClick={handleSharePdfLink}
                   aria-label="مشاركة الرابط"
-                  className="p-1.5 rounded-lg bg-white border border-emerald-200 text-emerald-800 shrink-0 active:scale-95 transition-transform cursor-pointer"
+                  className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 shrink-0 active:scale-95 transition-transform cursor-pointer"
                 >
                   <Share2 size={14} />
                 </button>
